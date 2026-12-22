@@ -1,0 +1,856 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jellyfin P2P Share — Design Document</title>
+<style>
+  :root{
+    --bg:#0f1117; --panel:#171a23; --panel2:#1d212c; --ink:#e6e8ee; --dim:#9aa3b2;
+    --line:#2a3040; --accent:#7c5cff; --accent2:#00b3a4; --warn:#ffb020; --bad:#ff6b6b; --good:#3ddc97;
+    --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{
+    margin:0;background:var(--bg);color:var(--ink);
+    font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+  }
+  .wrap{display:grid;grid-template-columns:280px minmax(0,1fr);max-width:1400px;margin:0 auto;gap:0}
+  /* ---------- nav ---------- */
+  nav{
+    position:sticky;top:0;height:100vh;overflow-y:auto;
+    border-right:1px solid var(--line);padding:28px 18px;background:#12141c;
+  }
+  nav h2{font-size:12px;letter-spacing:.14em;text-transform:uppercase;color:var(--dim);margin:0 0 14px}
+  nav a{display:block;color:var(--dim);text-decoration:none;font-size:13.5px;padding:5px 10px;border-radius:6px;border-left:2px solid transparent}
+  nav a:hover{color:var(--ink);background:var(--panel2)}
+  nav a.sub{padding-left:22px;font-size:12.5px;opacity:.82}
+  nav .badge{display:inline-block;margin-top:16px;font-size:11px;color:var(--dim);border:1px solid var(--line);border-radius:99px;padding:3px 9px}
+  /* ---------- main ---------- */
+  main{padding:44px 52px 120px;min-width:0}
+  header.doc{border-bottom:1px solid var(--line);padding-bottom:26px;margin-bottom:36px}
+  h1{font-size:34px;line-height:1.2;margin:0 0 10px;letter-spacing:-.02em}
+  .sub{color:var(--dim);font-size:15.5px;margin:0}
+  .meta{margin-top:18px;display:flex;flex-wrap:wrap;gap:8px}
+  .chip{font-size:12px;color:var(--dim);background:var(--panel);border:1px solid var(--line);border-radius:99px;padding:4px 11px}
+  h2{font-size:23px;margin:52px 0 14px;padding-bottom:9px;border-bottom:1px solid var(--line);letter-spacing:-.01em;scroll-margin-top:20px}
+  h3{font-size:17.5px;margin:32px 0 10px;color:#fff;scroll-margin-top:20px}
+  h4{font-size:14.5px;margin:22px 0 8px;color:var(--accent2);letter-spacing:.02em;text-transform:uppercase}
+  p{margin:12px 0}
+  ul,ol{margin:12px 0;padding-left:24px}
+  li{margin:6px 0}
+  code{font-family:var(--mono);font-size:.875em;background:#0b0d13;border:1px solid var(--line);border-radius:5px;padding:1.5px 5px;color:#c8d3ff}
+  pre{background:#0b0d13;border:1px solid var(--line);border-radius:10px;padding:16px 18px;overflow-x:auto;font-size:13px;line-height:1.6}
+  pre code{background:none;border:none;padding:0;color:#d5dcea}
+  .cmt{color:#6f7b91}
+  .kw{color:#c792ea}.str{color:#a5e6a0}.fn{color:#82aaff}.num{color:#f78c6c}
+  a{color:#9db4ff}
+  /* ---------- callouts ---------- */
+  .box{border-radius:10px;padding:15px 18px;margin:18px 0;border:1px solid var(--line);background:var(--panel);border-left-width:4px}
+  .box p:first-child{margin-top:0}.box p:last-child{margin-bottom:0}
+  .box .t{font-weight:650;font-size:13px;letter-spacing:.06em;text-transform:uppercase;margin-bottom:7px;display:block}
+  .ok{border-left-color:var(--good)}   .ok .t{color:var(--good)}
+  .warn{border-left-color:var(--warn)} .warn .t{color:var(--warn)}
+  .bad{border-left-color:var(--bad)}   .bad .t{color:var(--bad)}
+  .info{border-left-color:var(--accent)}.info .t{color:#a794ff}
+  /* ---------- table ---------- */
+  table{width:100%;border-collapse:collapse;margin:18px 0;font-size:14px}
+  th,td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{color:var(--dim);font-size:12px;text-transform:uppercase;letter-spacing:.09em;font-weight:600;background:var(--panel)}
+  tbody tr:hover{background:#141824}
+  td code{font-size:12.5px}
+  .tag{font-size:11px;padding:2px 7px;border-radius:5px;font-weight:600;white-space:nowrap}
+  .t-yes{background:rgba(61,220,151,.14);color:var(--good)}
+  .t-no{background:rgba(255,107,107,.14);color:var(--bad)}
+  .t-part{background:rgba(255,176,32,.14);color:var(--warn)}
+  /* ---------- diagram ---------- */
+  .diagram{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:22px;margin:22px 0;overflow-x:auto}
+  .diagram svg{display:block;margin:0 auto;max-width:100%;height:auto}
+  /* ---------- flow steps ---------- */
+  ol.flow{counter-reset:s;list-style:none;padding-left:0}
+  ol.flow>li{counter-increment:s;position:relative;padding:12px 0 12px 46px;border-bottom:1px dashed var(--line)}
+  ol.flow>li::before{
+    content:counter(s);position:absolute;left:0;top:12px;width:28px;height:28px;border-radius:50%;
+    background:var(--panel2);border:1px solid var(--accent);color:#c3b6ff;
+    display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:700;font-family:var(--mono)
+  }
+  ol.flow>li:last-child{border-bottom:none}
+  .kbd{font-family:var(--mono);font-size:12px;color:var(--dim)}
+  footer{margin-top:70px;padding-top:22px;border-top:1px solid var(--line);color:var(--dim);font-size:13px}
+  @media (max-width:1000px){
+    .wrap{grid-template-columns:1fr}
+    nav{position:static;height:auto;border-right:none;border-bottom:1px solid var(--line)}
+    main{padding:30px 20px 80px}
+    h1{font-size:27px}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<nav>
+  <h2>Contents</h2>
+  <a href="#goal">1. Goal &amp; non-goals</a>
+  <a href="#concepts">2. Concept</a>
+  <a href="#verify">3. What the code allows</a>
+  <a href="#faq" class="sub">3.7 Channels, libraries, APIs</a>
+  <a href="#arch">4. Architecture</a>
+  <a href="#components">5. Components</a>
+  <a href="#manifest" class="sub">5.1 Daily manifest</a>
+  <a href="#proxy" class="sub">5.2 Range-aware proxy</a>
+  <a href="#cache" class="sub">5.3 Cache lifecycle</a>
+  <a href="#auth" class="sub">5.4 Auth &amp; pairing</a>
+  <a href="#render" class="sub">5.5 Library surface</a>
+  <a href="#api">6. Peer API</a>
+  <a href="#schema">7. Data model</a>
+  <a href="#playback">8. Playback flows</a>
+  <a href="#security">9. Security</a>
+  <a href="#phases">10. Build phases</a>
+  <a href="#risks">11. Risks</a>
+  <a href="#open">12. Open questions</a>
+  <span class="badge">Verified against jellyfin/jellyfin @ 248e0db</span>
+</nav>
+
+<main>
+
+<header class="doc">
+  <h1>Jellyfin P2P Share</h1>
+  <p class="sub">A peer-to-peer plugin that lets independent Jellyfin instances <em>share</em> media — not mirror it. Peers publish daily manifests of what they hold; a remote item appears in your library and, on first play, is fetched from the owning peer and cached locally for every watch after.</p>
+  <div class="meta">
+    <span class="chip">Design doc — v0.1</span>
+    <span class="chip">Target: Jellyfin 10.10+ (.NET 9)</span>
+    <span class="chip">Plugin: C# / ASP.NET Core</span>
+    <span class="chip">Auth: user accounts + access tokens</span>
+  </div>
+</header>
+
+<!-- ============================================================ -->
+<h2 id="goal">1. Goal &amp; non-goals</h2>
+
+<p>The objective is <strong>sharing media between peers</strong>, not replicating libraries. Each instance stays authoritative over its own files. A peer can <em>offer</em> a set of items; a receiving instance can browse those offers and, when someone actually wants to watch one, pull the bytes and keep them.</p>
+
+<h3>In scope</h3>
+<ul>
+  <li>Peer discovery via a manually configured peer list (no DHT, no central directory).</li>
+  <li>A daily pull of each peer's <em>manifest</em> — a catalogue of what that peer is willing to serve.</li>
+  <li>Remote items surfaced in the local library as a distinct, clearly-labelled view.</li>
+  <li>On-demand fetch: first play downloads from the owner and streams at the same time.</li>
+  <li>Persistent local cache, so the second and later plays are pure local playback.</li>
+  <li>Authentication between peers using <strong>Jellyfin user accounts</strong>, so each peer's access is scoped to exactly the libraries it was granted.</li>
+</ul>
+
+<h3>Out of scope (deliberately)</h3>
+<ul>
+  <li><strong>Two-way library synchronisation.</strong> We are not reconciling metadata, watch state, or deletions across instances.</li>
+  <li><strong>Watch-progress sync.</strong> Interesting, but it is a different feature and it drags in conflict resolution.</li>
+  <li>NAT traversal / hole punching / relays. Peers must be mutually reachable (LAN, VPN, or public hostname).</li>
+  <li>Full-content pre-seeding, background mirroring, or "sync everything from peer X".</li>
+  <li>Write access to a peer. Peers are <em>read-only</em> to each other by design.</li>
+</ul>
+
+<div class="box info">
+  <span class="t">Framing</span>
+  <p>Think "read-only, lazy, cached mount of a friend's library", not "replication". The cache is a side effect of watching, which is why storage grows only with what people actually watch.</p>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="concepts">2. Concept</h2>
+
+<p>Three ideas carry the whole design.</p>
+
+<h3>2.1 The manifest is a pull, and it is only a catalogue</h3>
+<p>Once a day a scheduled task asks each configured peer for its manifest: item IDs, titles, artwork URLs, runtime, and — importantly — the full media stream metadata (codecs, resolution, bitrate) needed to make a playback decision <em>without</em> touching the peer's files. The manifest never contains media bytes and never contains file paths. It is a menu.</p>
+
+<h3>2.2 Playback is the trigger, not a button</h3>
+<p>There is no "download" button and no queue the user has to manage. The user presses play on a remote item; the plugin begins fetching and simultaneously starts feeding bytes to Jellyfin. Waiting is limited to a small buffer, and the item becomes fully local as a consequence of being watched.</p>
+
+<h3>2.3 Cache-on-watch gives sharing the right economics</h3>
+<p>Because the file lands on disk during the first watch, later watches are local — no peer traffic, no re-fetch, and the item keeps working if the peer is offline. Popular items naturally replicate to where they are watched; unwatched items cost nothing.</p>
+
+<!-- ============================================================ -->
+<h2 id="verify">3. What the code actually allows</h2>
+
+<p>This section is the reason the design looks the way it does. Everything below was read out of the Jellyfin source at commit <code>248e0db</code> rather than assumed, and a few of these findings invalidate the obvious implementation.</p>
+
+<h3>3.1 A plugin can own a stream URL, and Jellyfin will proxy it</h3>
+<p>When a media source has <code>Protocol = Http</code>, Jellyfin does not hand the URL to the client. It opens its own request and relays bytes, forwarding the client's <code>Range</code> header and mirroring the upstream status, <code>Content-Range</code> and <code>Accept-Ranges</code> back to the client (<code>Jellyfin.Api/Helpers/FileStreamResponseHelpers.cs</code>, <code>GetStaticRemoteStreamResult</code>). This is what makes a plugin-authored URL viable as a real playback path.</p>
+
+<div class="box ok">
+  <span class="t">Enabling finding</span>
+  <p><code>MediaSourceInfo { Protocol = Http, Path = &lt;plugin URL&gt; }</code> is server-side proxied. The plugin's HTTP endpoint <em>is</em> the media source.</p>
+</div>
+
+<h3>3.2 A growing file on disk cannot be seeked — the cache must be served over HTTP</h3>
+<p>This is the single most important constraint. Jellyfin has two ways to serve a file:</p>
+<ul>
+  <li><strong>Local file</strong> → <code>PhysicalFileResult { EnableRangeProcessing = true }</code>. ASP.NET Core computes ranges against the file's <em>current on-disk length</em>. For a file still being written, a seek past the downloaded region returns a short read, and the length contract changes under the client's feet.</li>
+  <li><strong>"Infinite" stream</strong> → <code>ProgressiveFileStream</code>, which explicitly refuses to seek: <code>CanSeek =&gt; false</code>, and <code>Length</code>/<code>Position</code>/<code>Seek</code> all throw <code>NotSupportedException</code>.</li>
+</ul>
+<p>So there is no Jellyfin facility for "partial file, seekable". There is also no <code>.part</code> handling anywhere in the codebase — a grep for it returns nothing.</p>
+
+<div class="box bad">
+  <span class="t">Design consequence</span>
+  <p>Never expose the in-progress cache file as <code>Protocol = File</code>. The plugin must publish <code>Protocol = Http</code> pointing at its own Range-aware endpoint, which resolves a request for not-yet-downloaded bytes by fetching that byte range from the owning peer. Seeking is then a first-class operation rather than a special case.</p>
+</div>
+
+<h3>3.3 Small field choices have large playback effects</h3>
+<table>
+  <thead><tr><th>Field</th><th>Required value / behaviour</th><th>Why</th></tr></thead>
+  <tbody>
+    <tr><td><code>IsRemote</code></td><td><strong>false</strong></td><td>If true, a user policy flag (<code>ForceRemoteSourceTranscoding</code>) can hard-disable direct play and direct stream, and the audio universal endpoint may 302-redirect to the raw URL, bypassing the cache.</td></tr>
+    <tr><td><code>Path</code></td><td>must not contain <code>.m3u</code></td><td><code>MediaSourceManager.SupportsDirectStream</code> forces support off if the path contains that substring.</td></tr>
+    <tr><td><code>Bitrate</code></td><td>always populate</td><td><code>IsBitrateLimitExceeded</code> substitutes 40 Mbps when bitrate is absent, which can trigger a transcode that nobody asked for.</td></tr>
+    <tr><td><code>MediaStreams</code></td><td>populate fully, real indices</td><td>A source with no video/audio stream or with <code>Index == -1</code> is treated as unprobed and can trigger a metadata refresh / probe against the peer.</td></tr>
+    <tr><td><code>RunTimeTicks</code></td><td>populate</td><td>Drives the seek bar and clamps transcode <code>-ss</code> seeking.</td></tr>
+  </tbody>
+</table>
+
+<h3>3.4 Supplying the source: channel vs. media source provider</h3>
+<p>Two extension points can inject a <code>MediaSourceInfo</code>:</p>
+<ul>
+  <li><strong><code>IChannel</code> + <code>IRequiresMediaInfoCallback</code></strong> — the documented way to surface remote content. It supplies media info per item and renders as a channel in the UI. Note results are cached in-memory for 5 minutes, and the paired <code>ChannelDynamicMediaSourceProvider.OpenMediaSource</code> simply throws <code>NotImplementedException</code> — channels supply <em>metadata</em>, never bytes.</li>
+  <li><strong><code>IMediaSourceProvider</code></strong> — registered by the host via <code>AddParts(GetExports&lt;IMediaSourceProvider&gt;())</code>, and <code>GetExports</code> walks plugin assemblies. This gets a plugin's sources merged into <code>GetPlaybackMediaSources</code> for real (non-channel) items.</li>
+</ul>
+<p>Either way, <strong>the bytes still come from the plugin's own HTTP endpoint</strong>. Byte-serving is a solved, supported problem via a different route: any <code>ControllerBase</code> in a loaded plugin assembly is auto-registered as an MVC application part (<code>ApplicationHost.GetApiPluginAssemblies</code> → <code>Startup</code> → <code>AddApplicationPart</code>). A plain plugin controller with Range support is therefore the correct place to serve media.</p>
+
+<h3>3.5 There is no download manager to reuse</h3>
+<p>There is no <code>ISyncManager</code> in this codebase, and the download/sync machinery is gone. Transcode throttling keeps <code>BytesDownloaded</code>/<code>BytesTranscoded</code> on <code>TranscodingJob</code>, but that is a rate limiter, not a download tracker. Cache state must be modelled by the plugin.</p>
+
+<h3>3.6 The one genuinely useful piece of prior art</h3>
+<p><code>src/Jellyfin.LiveTv/TunerHosts/SharedHttpStream.cs</code> is architecturally the same shape as this feature: it downloads a remote stream to a temp file while serving it, then exposes it over HTTP (<code>MediaSource.Path = .../LiveStreamFiles/&lt;id&gt;/stream.ts</code>, <code>Protocol = Http</code>). It is worth reading as a reference for concurrent-write/read handling. It cannot be reused directly: the serving endpoint is a hardcoded framework route keyed by Jellyfin's own open-streams dictionary, it is non-seekable, and a plugin cannot register a stream into it.</p>
+
+<!-- ============================================================ -->
+<h3 id="faq">3.7 Channels, libraries, and whether new APIs are needed</h3>
+
+<p>Three questions that the earlier draft answered only implicitly.</p>
+
+<h4>What is "the shared channel"?</h4>
+<p>A <strong>channel</strong> is a Jellyfin extension point (<code>IChannel</code>) for content that a plugin supplies on the fly rather than Jellyfin having scanned into its database. In the UI it is not a hidden area — <code>UserViewManager.GetUserViews</code> appends channel entries to the same "My Media" list that holds your libraries (<code>Emby.Server.Implementations/Library/UserViewManager.cs:120</code>). So "Alice's Shared Library" would appear as a tile alongside Movies and TV Shows.</p>
+<p>Concretely, the channel is the plugin's <em>catalogue view</em>: when the user opens it, the plugin answers "what does Alice have?" from the last manifest pull. Each item the user sees is a <code>ChannelItemInfo</code> that the plugin invents in memory. Nothing about a remote item is stored in your library database, which is the property worth having — if a peer disappears, there are no orphaned rows to clean up.</p>
+<div class="box info">
+  <span class="t">Naming</span>
+  <p>"Channel" is Jellyfin's internal word and it is a poor fit here — it suggests live TV. In the UI this should just be presented as <em>"Alice's Library"</em> or <em>"Shared with me"</em>. Users never need to know the mechanism is called a channel.</p>
+</div>
+
+<h4>Can I grant someone an existing library? Do I have to create a new one?</h4>
+<p><strong>Yes — you can grant an existing library directly.</strong> The grant is <code>UserPolicy.EnabledFolders</code>, which is an array of <code>Guid</code>s (<code>MediaBrowser.Model/Users/UserPolicy.cs:167</code>) holding the IDs of collection folders — i.e. libraries. Set <code>EnableAllFolders = false</code> and put your existing Movies library's GUID in <code>EnabledFolders</code>, and that peer sees your entire Movies library.</p>
+<p><strong>You only create a new library if you want to share less than a whole one.</strong> I grepped the codebase for any per-item, per-folder, or "share with user" primitive — there is none. There is no shared-folder concept, and no way to grant a subfolder of a library. The grant granularity stops at the library boundary. So:</p>
+<table>
+  <thead><tr><th>You want to share</th><th>What to do</th></tr></thead>
+  <tbody>
+    <tr><td>An entire existing library</td><td>Grant it directly — set <code>EnabledFolders = [that library's GUID]</code>. No new library needed.</td></tr>
+    <tr><td>Only some of a library</td><td>Create a second library pointing at only the folders you want to share, and grant that one. The library folder <em>is</em> the sharing boundary.</td></tr>
+    <tr><td>A curated hand-picked list of items</td><td>Not expressible as a user grant. Would need a dedicated library with symlinks/hardlinks, or the plugin itself enforcing the filter (see below).</td></tr>
+  </tbody>
+</table>
+<div class="box warn">
+  <span class="t">The plugin can filter beyond what the user account does</span>
+  <p>Because the plugin builds the manifest itself, it can apply its own per-peer item filter on top of the library grant — e.g. "share this library, but only items tagged <code>shareable</code>". That filter is enforced by <em>your code</em>, not by Jellyfin's authorization. It is a genuine convenience, but it is only as trustworthy as the plugin: a bug there is a disclosure, whereas the library grant is enforced by Jellyfin regardless of plugin correctness. Prefer the library boundary for anything that matters, and treat plugin-level filtering as a convenience layer.</p>
+</div>
+
+<h4>Why are new APIs needed — can't existing Jellyfin APIs be used?</h4>
+<p>This is the sharpest question, and the honest answer is: <strong>you can go a long way with existing APIs, but two things genuinely cannot be done with them.</strong></p>
+
+<p><strong>What existing APIs already do for you</strong> (verified against this commit):</p>
+<table>
+  <thead><tr><th>Need</th><th>Existing API</th><th>Verdict</th></tr></thead>
+  <tbody>
+    <tr><td>Authenticate a peer</td><td><code>POST /Users/AuthenticateByName</code></td><td><span class="tag t-yes">reuse as-is</span></td></tr>
+    <tr><td>List what a peer holds</td><td><code>GET /Items?parentId=&lt;lib&gt;&amp;recursive=true&amp;fields=MediaStreams</code></td><td><span class="tag t-yes">works</span> — <code>fields</code> accepts <code>MediaStreams</code>, so codec/resolution/bitrate come back without any custom endpoint</td></tr>
+    <tr><td>Item metadata &amp; artwork</td><td><code>GET /Items/{id}</code>, <code>GET /Items/{id}/Images/{type}</code></td><td><span class="tag t-yes">reuse as-is</span></td></tr>
+    <tr><td>Make a playback decision</td><td><code>GET /Items/{id}/PlaybackInfo</code></td><td><span class="tag t-yes">works</span> on the <em>owning</em> server</td></tr>
+    <tr><td>Download the actual bytes</td><td><code>GET /Videos/{id}/stream</code></td><td><span class="tag t-no">cannot be used</span></td></tr>
+    <tr><td>Serve cached bytes with seeking</td><td>—</td><td><span class="tag t-no">no such endpoint</span></td></tr>
+  </tbody>
+</table>
+
+<p><strong>Why <code>/Videos/{id}/stream</code> does not solve the byte-transfer problem.</strong> It looks like it should: give the peer a token, request the stream, save it. But it resolves an <code>itemId</code> through the owning server's library manager and then either proxies or transcodes through Jellyfin's own pipeline. It is built to hand bytes to a Jellyfin <em>player</em>, not to be a file-transfer API. Using it as one means: you inherit the owning server's transcode decisions (in this version remux is disabled, so you may get a full re-encode instead of the original file), you cannot ask for a specific byte range of the original file, and you have no integrity check that what you received is the file you catalogued. It also would not respect your cache's content-hash identity.</p>
+
+<p><strong>So the genuinely new surface is small — two endpoints, not six.</strong> Revisiting the earlier table with this lens:</p>
+<table>
+  <thead><tr><th>Endpoint from the earlier draft</th><th>Still needed?</th><th>Why</th></tr></thead>
+  <tbody>
+    <tr><td><code>GET /P2PShare/Manifest</code></td><td><span class="tag t-part">optional</span></td><td>Could be replaced by <code>GET /Items</code> + <code>fields=MediaStreams</code>. A dedicated endpoint is still worth it: one round trip instead of paging, stable schema, and it can carry the content hash that <code>/Items</code> does not expose.</td></tr>
+    <tr><td><code>GET /P2PShare/Info</code></td><td><span class="tag t-part">optional</span></td><td>Handshake/capability check. Convenience, not necessity.</td></tr>
+    <tr><td><code>GET /P2PShare/Image/{id}</code></td><td><span class="tag t-no">not needed</span></td><td>Use Jellyfin's existing image endpoints, cached locally on first fetch.</td></tr>
+    <tr><td><code>GET /P2PShare/Blob/{itemId}</code></td><td><span class="tag t-yes">required</span></td><td>Range-accurate access to the <em>original file bytes</em>, bypassing transcode decisions. Nothing existing does this.</td></tr>
+    <tr><td><code>GET /P2PShare/Stream/{cacheKey}</code></td><td><span class="tag t-yes">required</span></td><td>The local Range-aware cache proxy. This is unavoidably new: no Jellyfin endpoint can serve a file that is still being written.</td></tr>
+  </tbody>
+</table>
+
+<div class="box ok">
+  <span class="t">Answer in one line</span>
+  <p>Reuse Jellyfin's existing auth, item listing, metadata and image APIs. Two new endpoints are unavoidable — the peer-side <em>blob</em> endpoint (so you fetch original file bytes with ranges rather than a transcoded stream) and the local <em>cache proxy</em> (so a partially-downloaded file can be served with working seeks). Everything else in the earlier API table was avoidable and has been trimmed.</p>
+</div>
+
+<div class="box warn">
+  <span class="t">The browser caveat</span>
+  <p>The question of "can an end user with a browser do this" has a subtlety worth stating: a browser <em>can</em> call <code>GET /Items</code> and <code>/Videos/{id}/stream</code> with a token, and you can prototype discovery that way immediately. What a browser cannot do is give you the two things that matter — targeted byte ranges of an original file, and a local URL that serves a still-growing cache. Those are server-side behaviours, which is why the plugin exists at all.</p>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="arch">4. Architecture</h2>
+
+<div class="diagram">
+<svg viewBox="0 0 900 470" xmlns="http://www.w3.org/2000/svg" font-family="ui-monospace,Menlo,monospace" font-size="11">
+  <defs>
+    <marker id="ar" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto">
+      <path d="M0,0 L7,3 L0,6 z" fill="#7c5cff"/>
+    </marker>
+    <marker id="ar2" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto">
+      <path d="M0,0 L7,3 L0,6 z" fill="#00b3a4"/>
+    </marker>
+  </defs>
+
+  <!-- Peer A box -->
+  <rect x="18" y="20" width="360" height="420" rx="12" fill="#171a23" stroke="#2a3040"/>
+  <text x="34" y="44" fill="#9aa3b2" font-size="12" letter-spacing="1">PEER A  (owner / seeder)</text>
+
+  <rect x="40" y="62" width="316" height="46" rx="8" fill="#1d212c" stroke="#2a3040"/>
+  <text x="56" y="82" fill="#e6e8ee">Jellyfin</text>
+  <text x="56" y="97" fill="#9aa3b2" font-size="10">localhost, has the files</text>
+
+  <rect x="40" y="126" width="316" height="52" rx="8" fill="#1d212c" stroke="#2a3040"/>
+  <text x="56" y="146" fill="#c8d3ff">Local Library</text>
+  <text x="56" y="161" fill="#9aa3b2" font-size="10">/media/movies/... (files on disk)</text>
+
+  <rect x="40" y="196" width="316" height="106" rx="8" fill="#20232f" stroke="#7c5cff"/>
+  <text x="56" y="216" fill="#c3b6ff">P2P Share plugin</text>
+  <text x="56" y="234" fill="#9aa3b2" font-size="10">• ManifestBuilder</text>
+  <text x="56" y="249" fill="#9aa3b2" font-size="10">• PeerAuthController  (login)</text>
+  <text x="56" y="264" fill="#9aa3b2" font-size="10">• ManifestController  (catalogue)</text>
+  <text x="56" y="279" fill="#9aa3b2" font-size="10">• BlobController      (Range GET)</text>
+  <text x="56" y="294" fill="#9aa3b2" font-size="10">• granted user: "peer-b"</text>
+
+  <rect x="40" y="320" width="316" height="52" rx="8" fill="#1d212c" stroke="#2a3040"/>
+  <text x="56" y="340" fill="#e6e8ee">Granted library</text>
+  <text x="56" y="355" fill="#9aa3b2" font-size="10">only this folder is exposed</text>
+
+  <rect x="40" y="388" width="316" height="36" rx="8" fill="#141824" stroke="#2a3040"/>
+  <text x="56" y="411" fill="#9aa3b2" font-size="10">config: peers.json + state.db</text>
+
+  <!-- Peer B box -->
+  <rect x="522" y="20" width="360" height="420" rx="12" fill="#171a23" stroke="#2a3040"/>
+  <text x="538" y="44" fill="#9aa3b2" font-size="12" letter-spacing="1">PEER B  (consumer / watcher)</text>
+
+  <rect x="544" y="62" width="316" height="46" rx="8" fill="#1d212c" stroke="#2a3040"/>
+  <text x="560" y="82" fill="#e6e8ee">Jellyfin</text>
+  <text x="560" y="97" fill="#9aa3b2" font-size="10">localhost, user presses play</text>
+
+  <rect x="544" y="126" width="316" height="70" rx="8" fill="#1d212c" stroke="#2a3040"/>
+  <text x="560" y="146" fill="#e6e8ee">Library view</text>
+  <text x="560" y="161" fill="#9aa3b2" font-size="10">"Shared" folder + cached items</text>
+  <text x="560" y="178" fill="#9aa3b2" font-size="10">remote items appear after manifest pull</text>
+
+  <rect x="544" y="214" width="316" height="106" rx="8" fill="#20232f" stroke="#7c5cff"/>
+  <text x="560" y="234" fill="#c3b6ff">P2P Share plugin</text>
+  <text x="560" y="252" fill="#9aa3b2" font-size="10">• ManifestSyncTask (daily)</text>
+  <text x="560" y="267" fill="#9aa3b2" font-size="10">• SharedMediaSourceProvider</text>
+  <text x="560" y="282" fill="#9aa3b2" font-size="10">• CacheProxyController  <tspan fill="#3ddc97">Range-aware</tspan></text>
+  <text x="560" y="297" fill="#9aa3b2" font-size="10">• PeerClient (auth + fetch)</text>
+  <text x="544" y="311" fill="#9aa3b2" font-size="10"> </text>
+
+  <rect x="544" y="338" width="316" height="52" rx="8" fill="#1d212c" stroke="#2a3040"/>
+  <text x="560" y="358" fill="#e6e8ee">Local cache</text>
+  <text x="560" y="373" fill="#9aa3b2" font-size="10">.part → finalised media file</text>
+
+  <rect x="544" y="406" width="316" height="26" rx="8" fill="#141824" stroke="#2a3040"/>
+  <text x="560" y="423" fill="#9aa3b2" font-size="10">peer token stored, scoped to user</text>
+
+  <!-- arrows -->
+  <line x1="378" y1="240" x2="522" y2="200" stroke="#00b3a4" stroke-width="1.6" marker-end="url(#ar2)"/>
+  <text x="392" y="196" fill="#00b3a4" font-size="10">1. login (user+pw)</text>
+
+  <line x1="522" y1="248" x2="378" y2="270" stroke="#7c5cff" stroke-width="1.6" marker-end="url(#ar)"/>
+  <text x="386" y="288" fill="#7c5cff" font-size="10">2. manifest (daily)</text>
+
+  <line x1="522" y1="330" x2="378" y2="345" stroke="#7c5cff" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#ar)"/>
+  <text x="384" y="365" fill="#7c5cff" font-size="10">3. Range GET on play</text>
+
+  <line x1="378" y1="332" x2="522" y2="318" stroke="#00b3a4" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#ar2)"/>
+  <text x="386" y="312" fill="#00b3a4" font-size="10">4. bytes → cache</text>
+</svg>
+</div>
+
+<p>The two instances are symmetric: every node runs the same plugin and can be both a seeder and a consumer. The asymmetry in the diagram is only about who holds the file.</p>
+
+<h3>4.1 Why the cache is served by the plugin, not Jellyfin</h3>
+<p>Because the cache is incomplete for part of its life, and Jellyfin's file serving assumes a file of known, fixed length. The plugin's <code>CacheProxyController</code> is the only component that understands "this file is still filling in", and it is also the only place that can transparently fetch the missing range from the peer. Pointing <code>MediaSourceInfo.Path</code> at it makes the incomplete state invisible to Jellyfin and to clients.</p>
+
+<h3>4.2 The two tiers of item</h3>
+<table>
+  <thead><tr><th>Tier</th><th>Source</th><th>Playback path</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Remote (not cached)</strong></td><td>Peer manifest only</td><td><code>Path</code> → CacheProxyController → downloads and caches while streaming</td></tr>
+    <tr><td><strong>Cached</strong></td><td>Local cache file is complete</td><td>Same proxy URL, but it now serves a complete local file — effectively instant, no peer traffic, works offline</td></tr>
+  </tbody>
+</table>
+<p>Keeping the URL stable across both states is deliberate: the item's <code>MediaSourceInfo</code> does not change when a download finishes, so nothing needs to be invalidated and no client sees a discontinuity.</p>
+
+<!-- ============================================================ -->
+<h2 id="components">5. Components</h2>
+
+<h3 id="manifest">5.1 Daily manifest</h3>
+<p>A scheduled task (<code>IScheduledTask</code>, key <code>P2PShareManifestSync</code>, daily trigger) walks the peer list, authenticates if needed, and pulls each peer's manifest. The manifest is a catalogue plus everything needed for a playback decision:</p>
+
+<pre><code><span class="cmt">// GET /P2PShare/Manifest  →  application/json</span>
+{
+  <span class="str">"schemaVersion"</span>: <span class="num">1</span>,
+  <span class="str">"serverId"</span>: <span class="str">"a1b2c3..."</span>,          <span class="cmt">// stable peer identity</span>
+  <span class="str">"serverName"</span>: <span class="str">"Alice's Jellyfin"</span>,
+  <span class="str">"generatedAt"</span>: <span class="str">"2026-12-21T04:00:00Z"</span>,
+  <span class="str">"totalItems"</span>: <span class="num">1043</span>,
+  <span class="str">"items"</span>: [
+    {
+      <span class="str">"id"</span>: <span class="str">"9f8e... "</span>,                  <span class="cmt">// item GUID on the owner</span>
+      <span class="str">"kind"</span>: <span class="str">"Movie"</span>,
+      <span class="str">"name"</span>: <span class="str">"Some Film"</span>,
+      <span class="str">"productionYear"</span>: <span class="num">1999</span>,
+      <span class="str">"runTimeTicks"</span>: <span class="num">72000000000</span>,
+      <span class="str">"overview"</span>: <span class="str">"..."</span>,
+      <span class="str">"genres"</span>: [<span class="str">"Drama"</span>],
+      <span class="str">"officialRating"</span>: <span class="str">"PG-13"</span>,
+      <span class="str">"communityRating"</span>: <span class="num">7.8</span>,
+      <span class="str">"providerIds"</span>: { <span class="str">"Tmdb"</span>: <span class="str">"603"</span>, <span class="str">"Imdb"</span>: <span class="str">"tt0133093"</span> },
+      <span class="str">"imageTags"</span>: { <span class="str">"Primary"</span>: <span class="str">"abc123"</span> },
+      <span class="str">"media"</span>: {
+        <span class="str">"container"</span>: <span class="str">"mkv"</span>,
+        <span class="str">"size"</span>: <span class="num">8321499136</span>,
+        <span class="str">"bitrate"</span>: <span class="num">8123456</span>,
+        <span class="str">"hash"</span>: <span class="str">"sha256:9f2c..."</span>,       <span class="cmt">// cache identity + integrity</span>
+        <span class="str">"streams"</span>: [
+          { <span class="str">"index"</span>:<span class="num">0</span>, <span class="str">"type"</span>:<span class="str">"Video"</span>, <span class="str">"codec"</span>:<span class="str">"h264"</span>, <span class="str">"width"</span>:<span class="num">1920</span>,
+            <span class="str">"height"</span>:<span class="num">1080</span>, <span class="str">"bitRate"</span>:<span class="num">7800000</span>, <span class="str">"profile"</span>:<span class="str">"High"</span> },
+          { <span class="str">"index"</span>:<span class="num">1</span>, <span class="str">"type"</span>:<span class="str">"Audio"</span>, <span class="str">"codec"</span>:<span class="str">"aac"</span>, <span class="str">"channels"</span>:<span class="num">6</span>,
+            <span class="str">"bitRate"</span>:<span class="num">384000</span>, <span class="str">"language"</span>:<span class="str">"eng"</span> }
+        ]
+      }
+    }
+  ]
+}
+</code></pre>
+
+<p>The embedded <code>streams</code> array is what lets the receiving side construct a complete <code>MediaSourceInfo</code> and make a direct-play decision without probing the peer. Getting it right avoids a metadata refresh against a remote host during playback.</p>
+
+<div class="box warn">
+  <span class="t">Note</span>
+  <p>Manifests are differential-friendly but the first version should be a full pull. A few thousand items of this shape is single-digit megabytes, and correctness beats cleverness until the format is stable. Add <code>?since=</code> later if a real peer proves it necessary.</p>
+</div>
+
+<h3 id="proxy">5.2 The Range-aware cache proxy</h3>
+<p>This is the heart of the plugin. It answers a byte-range request using a blend of local cache and upstream fetch.</p>
+
+<ol class="flow">
+  <li>Receive <code>GET /P2PShare/Stream/{cacheKey}</code> with an optional <code>Range</code> header. Jellyfin forwards the client's Range header verbatim, and ffmpeg may also request the same URL independently during a transcode.</li>
+  <li>Consult the cache state for <code>cacheKey</code> → local file, contiguous downloaded extent, total size, and owning peer.</li>
+  <li>If the requested range is <strong>already local</strong>: serve it from the file, return <code>206</code> with a correct <code>Content-Range</code> and <code>Accept-Ranges: bytes</code>. This is the common case after first watch.</li>
+  <li>If the range is <strong>not yet local</strong>: issue a Range request to the owning peer for exactly the missing interval, write the incoming bytes to the cache file at the correct offset, and relay them to the client as they arrive.</li>
+  <li><strong>Coalesce concurrent readers.</strong> A transcode (ffmpeg) and a direct-play client can hit the same URL at once. Reads for overlapping regions must share one upstream fetch through a per-key reader coordinator rather than each opening their own.</li>
+  <li>On completion, verify the hash from the manifest and atomically promote <code>.part</code> → final file. From then on step 3 always wins.</li>
+</ol>
+
+<pre><code><span class="cmt">// Sketch: range resolution is the whole trick.</span>
+<span class="kw">var</span> want = ParseRange(request.Headers.Range, state.TotalSize);   <span class="cmt">// null = whole file</span>
+<span class="kw">var</span> have = state.ContiguousExtent;                              <span class="cmt">// [0, downloadedBytes)</span>
+
+<span class="kw">if</span> (want.IsSubsetOf(have))
+    <span class="kw">return</span> ServeLocal(state, want);          <span class="cmt">// fast path — no peer traffic</span>
+
+<span class="cmt">// Slow path: fetch just the gap, streaming through to the client.</span>
+<span class="kw">var</span> gap = want.Minus(have);
+<span class="kw">return</span> <span class="kw">await</span> _cache.FetchAndRelayAsync(state, want, gap, Response.Body, ct);
+</code></pre>
+
+<div class="box bad">
+  <span class="t">Hard requirements</span>
+  <ul style="margin:0">
+    <li>The media URL must <strong>not</strong> contain the substring <code>.m3u</code> — Jellyfin forces <code>SupportsDirectStream = false</code> if it does.</li>
+    <li>Always emit a correct <code>Content-Length</code>, <code>Content-Range</code> and <code>Accept-Ranges: bytes</code>. Jellyfin mirrors these straight to the client; if they lie, seeking breaks in ways that look like player bugs.</li>
+    <li>Handle <code>HEAD</code> as well as <code>GET</code>.</li>
+    <li>Tolerate two independent readers of one <code>cacheKey</code> (direct play + ffmpeg transcode).</li>
+    <li>Never block a request thread indefinitely on a peer that has gone away — time out and return a clean error rather than hanging the player.</li>
+  </ul>
+</div>
+
+<h3 id="cache">5.3 Cache lifecycle</h3>
+<p>Downloading into <code>&lt;cache&gt;/&lt;sha256&gt;.part</code> and renaming on completion keeps partial state unambiguous and makes the "is it complete?" question a filesystem fact rather than a database claim.</p>
+
+<table>
+  <thead><tr><th>Concern</th><th>Approach</th></tr></thead>
+  <tbody>
+    <tr><td>Identity</td><td>Cache key is the content hash from the manifest, not the item ID. Two peers offering the same film dedupe to one file.</td></tr>
+    <tr><td>Atomicity</td><td>Write <code>.part</code>, verify hash, then <code>rename()</code> to the final name. A crash leaves a <code>.part</code> that is obviously incomplete.</td></tr>
+    <tr><td>Resumability</td><td>The contiguous extent is recoverable from the <code>.part</code> file's length, so an interrupted download resumes without a separate index.</td></tr>
+    <tr><td>Eviction</td><td>LRU by last-played, with a configurable size ceiling. Pin an item to exempt it. Never evict while a stream is open.</td></tr>
+    <tr><td>Integrity</td><td>Verify the manifest hash once, on completion. Optionally re-verify on demand if playback errors suggest corruption.</td></tr>
+  </tbody>
+</table>
+
+<div class="box info">
+  <span class="t">Sparse vs. contiguous</span>
+  <p>The first version should only ever extend the contiguous downloaded extent from zero — i.e. keep a single high-water mark. Seeking into undownloaded territory fetches forward from the high-water mark and discards nothing. Arbitrary sparse ranges are more elegant, but they bring a bitmap, more failure modes, and no user-visible benefit for linear playback. Start simple; the proxy interface does not change if sparse support is added later.</p>
+</div>
+
+<h3 id="auth">5.4 Auth &amp; pairing</h3>
+<p>Peer access uses a <strong>dedicated non-admin Jellyfin user per peer</strong>. This is the only mechanism in Jellyfin that yields a genuinely scoped, revocable credential — and it is exactly why API keys are unsuitable.</p>
+
+<h4>Why not API keys</h4>
+<p>Jellyfin's admin gate is a role claim: <code>RequiresElevation</code> requires the <code>Administrator</code> role. In <code>CustomAuthenticationHandler</code>, an API key is unconditionally assigned that role:</p>
+<pre><code><span class="kw">var</span> role = UserRoles.User;
+<span class="kw">if</span> (authorizationInfo.IsApiKey
+    || (authorizationInfo.User?.HasPermission(PermissionKind.IsAdministrator) ?? <span class="kw">false</span>))
+    role = UserRoles.Administrator;</code></pre>
+<p>An API key <em>is</em> an administrator, always. It cannot be narrowed. A user account, by contrast, can be denied <code>IsAdministrator</code> and restricted to a specific set of libraries.</p>
+
+<h4>The boundary a peer user actually gets</h4>
+<table>
+  <thead><tr><th>Capability</th><th>Non-admin peer</th><th>Enforced by</th></tr></thead>
+  <tbody>
+    <tr><td>Read items in <strong>granted</strong> libraries</td><td><span class="tag t-yes">allowed</span></td><td><code>Folder.IsVisible</code>, <code>BaseItem</code> traversal</td></tr>
+    <tr><td>Read items in other libraries</td><td><span class="tag t-no">401</span></td><td><code>ItemsController</code> → <code>!item.IsVisible(user)</code></td></tr>
+    <tr><td>Admin endpoints (config, users, plugins, logs)</td><td><span class="tag t-no">denied</span></td><td><code>RequiresElevation</code> role claim</td></tr>
+    <tr><td>Widen its own library grant</td><td><span class="tag t-no">denied</span></td><td><code>POST /Users/{id}/Policy</code> is elevated</td></tr>
+    <tr><td>Reach the server at all if remote</td><td><span class="tag t-part">needs EnableRemoteAccess</span></td><td><code>DefaultAuthorizationHandler</code></td></tr>
+    <tr><td>List / revoke devices &amp; tokens</td><td><span class="tag t-no">denied</span></td><td><code>DevicesController</code> is elevated</td></tr>
+  </tbody>
+</table>
+
+<h4>Pairing flow</h4>
+<ol class="flow">
+  <li>Decide what to share: <strong>grant an existing library as-is</strong>, or create a dedicated library if you want to share only part of one (grant granularity stops at the library boundary).</li>
+  <li>The owning admin creates a user for the peer, e.g. <code>peer-b</code>, with a generated password.</li>
+  <li>They apply a locked-down policy (below) granting only that library, and hand the credentials to peer B out of band.</li>
+  <li>Peer B stores the credentials in its own config and exchanges them for an access token via <code>POST /Users/AuthenticateByName</code>.</li>
+  <li>Subsequent calls use that token. The token has <strong>no expiry</strong>, so re-login is only needed if it is revoked or the password changes.</li>
+</ol>
+
+<pre><code><span class="cmt">// The policy must be set explicitly: UserPolicy defaults are permissive</span>
+<span class="cmt">// (EnableAllFolders = true), which would expose the entire server.</span>
+<span class="kw">var</span> policy = <span class="kw">new</span> UserPolicy {
+    IsAdministrator          = <span class="kw">false</span>,
+    EnableAllFolders         = <span class="kw">false</span>,              <span class="cmt">// <-- critical</span>
+    EnabledFolders           = [ sharedLibraryId ],  <span class="cmt">// only this</span>
+    EnableRemoteAccess       = <span class="kw">true</span>,               <span class="cmt">// peer is off-LAN</span>
+    EnableContentDownloading = <span class="kw">false</span>,
+    EnableContentDeletion    = <span class="kw">false</span>,
+    EnableCollectionManagement = <span class="kw">false</span>,
+    EnableSubtitleManagement = <span class="kw">false</span>,
+    EnableLiveTvAccess       = <span class="kw">false</span>,
+    EnableSyncTranscoding    = <span class="kw">false</span>,
+    EnableMediaConversion    = <span class="kw">false</span>,
+    EnableAllDevices         = <span class="kw">false</span>,
+    EnabledDevices           = [ peerDeviceId ],     <span class="cmt">// bind to one device</span>
+    EnablePublicSharing      = <span class="kw">false</span>
+};
+<span class="kw">await</span> _userManager.UpdatePolicyAsync(peerUserId, policy);</code></pre>
+
+<div class="box warn">
+  <span class="t">Device IDs matter</span>
+  <p>Jellyfin enforces one token per (user, <code>DeviceId</code>): re-authenticating with the same <code>DeviceId</code> logs out the previous token. Each peer must therefore use a <strong>stable, distinct</strong> <code>DeviceId</code> — deriving it from the peer's own server ID is a good convention. Reusing a shared constant causes peers to evict each other's sessions.</p>
+</div>
+
+<h3 id="render">5.5 Surfacing remote items in the library</h3>
+<p>After a manifest pull, remote items need to be visible and playable. Two options, and they have real trade-offs:</p>
+
+<table>
+  <thead><tr><th></th><th>Channel (<code>IChannel</code>)</th><th>Virtual folder via <code>IMediaSourceProvider</code></th></tr></thead>
+  <tbody>
+    <tr><td>Integration effort</td><td>Low — documented extension point</td><td>Higher — must create and maintain items in the library DB</td></tr>
+    <tr><td>Native library feel</td><td>Appears in "My Media" alongside libraries</td><td>Appears as a normal library folder</td></tr>
+    <tr><td>Metadata control</td><td>Per <code>ChannelItemInfo</code></td><td>Full <code>BaseItem</code> fields</td></tr>
+    <tr><td>Caching caveat</td><td>Media info cached <strong>5 min</strong>; supply bytes via own controller</td><td>No channel cache; more moving parts</td></tr>
+    <tr><td>Playback bytes</td><td colspan="2">Either way, served by the plugin's own Range-aware controller</td></tr>
+  </tbody>
+</table>
+
+<div class="box info">
+  <span class="t">Recommendation</span>
+  <p>Start with <strong><code>IChannel</code></strong>. It is the supported path for remote content, and it renders as a tile in the same "My Media" list as real libraries rather than in a separate area. It also keeps peer state out of the local library database (an important property — a peer going away should not leave orphaned rows). Present it to users as "Alice's Library", never as a "channel". Revisit a virtual folder only if the browse UX proves too limiting.</p>
+</div>
+
+<p>Because channel media info is cached for five minutes, the plugin should hold its own manifest cache and treat the 5-minute channel cache as a per-item detail rather than the source of truth. Artwork should be proxied and cached locally so browsing an offline peer's catalogue still renders.</p>
+
+<!-- ============================================================ -->
+<h2 id="api">6. Peer API</h2>
+
+<p>Plugin controllers are auto-registered as MVC application parts, so these are ordinary ASP.NET routes. All of them except login require a valid Jellyfin token and are additionally gated by the plugin's own peer check.</p>
+
+<div class="box ok">
+  <span class="t">Only two endpoints are genuinely new</span>
+  <p>Auth, item listing, metadata and images all reuse stock Jellyfin APIs (see §3.7). The plugin only needs to add the peer-side blob endpoint and the local cache proxy. The manifest endpoint is a convenience.</p>
+</div>
+
+<table>
+  <thead><tr><th>Method</th><th>Route</th><th>Auth</th><th>Status</th><th>Purpose</th></tr></thead>
+  <tbody>
+    <tr><td><code>POST</code></td><td><code>/Users/AuthenticateByName</code></td><td>none (built-in)</td><td><span class="tag t-yes">existing</span></td><td>Exchange credentials for an access token. Distinct <code>DeviceId</code> per peer.</td></tr>
+    <tr><td><code>GET</code></td><td><code>/Items?parentId=&amp;recursive=true&amp;fields=MediaStreams</code></td><td>token</td><td><span class="tag t-yes">existing</span></td><td>Catalogue listing. <code>fields=MediaStreams</code> returns codec/resolution/bitrate, enough for a playback decision.</td></tr>
+    <tr><td><code>GET</code></td><td><code>/Items/{id}</code>, <code>/Items/{id}/Images/{type}</code></td><td>token</td><td><span class="tag t-yes">existing</span></td><td>Metadata and artwork for browsing.</td></tr>
+    <tr><td><code>GET</code></td><td><code>/P2PShare/Manifest</code></td><td>token</td><td><span class="tag t-part">optional</span></td><td>Single-round-trip catalogue incl. content hash. Filtered to what the calling peer may see.</td></tr>
+    <tr><td><code>GET</code></td><td><code>/P2PShare/Info</code></td><td>token</td><td><span class="tag t-part">optional</span></td><td>Handshake: schema version, server id, capabilities. Used at pairing time.</td></tr>
+    <tr><td><code>GET</code>/<code>HEAD</code></td><td><code>/P2PShare/Blob/{itemId}</code></td><td>token</td><td><span class="tag t-no">required</span></td><td>Range-accurate access to the <em>original file bytes</em>, bypassing the owner's transcode pipeline entirely.</td></tr>
+    <tr><td><code>GET</code>/<code>HEAD</code></td><td><code>/P2PShare/Stream/{cacheKey}</code></td><td>local token</td><td><span class="tag t-no">required</span></td><td>The local Range-aware cache proxy. This is the URL placed in <code>MediaSourceInfo.Path</code>.</td></tr>
+  </tbody>
+</table>
+
+<div class="box warn">
+  <span class="t">Why not just use <code>/Videos/{id}/stream</code> to fetch from a peer?</span>
+  <p>It resolves an item through the owner's library and runs bytes through Jellyfin's own streaming/transcode pipeline. That means you inherit the owner's transcode decisions (in this version remux is disabled, so you may receive a full re-encode rather than the original file), you cannot request an arbitrary byte range of the original, and you have no way to verify integrity against the hash you catalogued. A blob endpoint that serves original bytes with ranges avoids all three problems.</p>
+</div>
+
+<div class="box warn">
+  <span class="t">Authorization is not automatic</span>
+  <p>Plugin controllers are registered as application parts but are <strong>not</strong> <code>[Authorize]</code> by default. Every peer-facing endpoint must validate the token explicitly (via <code>IAuthorizationContext</code> / <code>IAuthService</code>) and confirm the caller is the expected peer user. Relying on obscurity of the route would expose media bytes to anyone who can reach the port.</p>
+</div>
+
+<h4>Verifying a request is the peer, not an ordinary user</h4>
+<pre><code><span class="kw">var</span> auth = <span class="kw">await</span> _authContext.GetAuthorizationInfo(Request);
+<span class="kw">if</span> (!auth.IsAuthenticated || auth.IsApiKey) <span class="kw">return</span> Unauthorized();
+
+<span class="cmt">// Confirm this is one of the configured peer accounts, and that the</span>
+<span class="cmt">// manifest/blob request is scoped to what that peer was granted.</span>
+<span class="kw">if</span> (!_peerRegistry.IsKnownPeerUser(auth.UserId)) <span class="kw">return</span> Forbid();</code></pre>
+
+<!-- ============================================================ -->
+<h2 id="schema">7. Data model</h2>
+
+<p>Two stores: a small JSON config for peers and credentials, and a SQLite database for manifest and cache state. Keeping the two separate means the config file is hand-editable and secrets live in exactly one place.</p>
+
+<pre><code><span class="cmt">// peers.json  (plugin config, secrets included — restrict file permissions)</span>
+{
+  <span class="str">"cachePath"</span>: <span class="str">"/var/cache/jellyfin-p2p"</span>,
+  <span class="str">"cacheLimitBytes"</span>: <span class="num">549755813888</span>,
+  <span class="str">"peers"</span>: [
+    {
+      <span class="str">"serverId"</span>: <span class="str">"a1b2c3d4..."</span>,
+      <span class="str">"name"</span>: <span class="str">"Alice"</span>,
+      <span class="str">"baseUrl"</span>: <span class="str">"https://jellyfin.alice.example"</span>,
+      <span class="str">"username"</span>: <span class="str">"peer-b"</span>,
+      <span class="str">"password"</span>: <span class="str">"&lt;generated&gt;"</span>,
+      <span class="str">"deviceId"</span>: <span class="str">"p2p-&lt;localServerId&gt;"</span>,
+      <span class="str">"accessToken"</span>: <span class="str">"&lt;cached after first login&gt;"</span>,
+      <span class="str">"deviceIdUsed"</span>: <span class="str">"..."</span>,
+      <span class="str">"enabled"</span>: <span class="kw">true</span>
+    }
+  ],
+  <span class="str">"share"</span>: {
+    <span class="str">"enabled"</span>: <span class="kw">true</span>,
+    <span class="str">"libraryIds"</span>: [<span class="str">"&lt;shared library guid&gt;"</span>],
+    <span class="str">"maxConcurrentUploads"</span>: <span class="num">4</span>
+  }
+}
+</code></pre>
+
+<pre><code><span class="cmt">-- state.db</span>
+
+<span class="kw">CREATE TABLE</span> manifest_item (
+  cache_key      <span class="kw">TEXT PRIMARY KEY</span>,   <span class="cmt">-- sha256 of content</span>
+  peer_server_id <span class="kw">TEXT NOT NULL</span>,
+  peer_item_id   <span class="kw">TEXT NOT NULL</span>,
+  name           <span class="kw">TEXT NOT NULL</span>,
+  kind           <span class="kw">TEXT NOT NULL</span>,
+  run_time_ticks <span class="kw">INTEGER</span>,
+  size_bytes     <span class="kw">INTEGER NOT NULL</span>,
+  container      <span class="kw">TEXT</span>,
+  bitrate        <span class="kw">INTEGER</span>,
+  payload_json   <span class="kw">TEXT NOT NULL</span>,      <span class="cmt">-- full item, incl. streams</span>
+  first_seen_at  <span class="kw">TEXT NOT NULL</span>,
+  last_seen_at   <span class="kw">TEXT NOT NULL</span>       <span class="cmt">-- disappearance => stale, not deleted</span>
+);
+<span class="kw">CREATE INDEX</span> idx_manifest_peer <span class="kw">ON</span> manifest_item(peer_server_id);
+
+<span class="kw">CREATE TABLE</span> cache_entry (
+  cache_key      <span class="kw">TEXT PRIMARY KEY</span>,
+  state          <span class="kw">TEXT NOT NULL</span>,       <span class="cmt">-- absent|partial|complete|corrupt</span>
+  part_path      <span class="kw">TEXT</span>,
+  final_path     <span class="kw">TEXT</span>,
+  bytes_present  <span class="kw">INTEGER NOT NULL DEFAULT</span> <span class="num">0</span>,
+  total_bytes    <span class="kw">INTEGER NOT NULL</span>,
+  verified_at    <span class="kw">TEXT</span>,
+  last_played_at <span class="kw">TEXT</span>,               <span class="cmt">-- drives LRU eviction</span>
+  pinned         <span class="kw">INTEGER NOT NULL DEFAULT</span> <span class="num">0</span>
+);
+
+<span class="kw">CREATE TABLE</span> peer_state (
+  server_id      <span class="kw">TEXT PRIMARY KEY</span>,
+  last_sync_at   <span class="kw">TEXT</span>,
+  last_error     <span class="kw">TEXT</span>,
+  reachable      <span class="kw">INTEGER NOT NULL DEFAULT</span> <span class="num">0</span>,
+  manifest_etag  <span class="kw">TEXT</span>                 <span class="cmt">-- cheap no-change detection</span>
+);
+</code></pre>
+
+<div class="box info">
+  <span class="t">Disappearance is not deletion</span>
+  <p>If an item vanishes from a peer's manifest it should be marked stale, not purged. Peers go offline, libraries get temporarily unmounted, and a share may be paused. A complete local cache file should keep working even if the peer never comes back — that is a feature, not an inconsistency.</p>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="playback">8. Playback flows</h2>
+
+<h3>8.1 First play (remote, uncached)</h3>
+<ol class="flow">
+  <li>User opens the shared channel and presses play on a remote item.</li>
+  <li>Jellyfin asks the channel for media info; the plugin returns a <code>MediaSourceInfo</code> with <code>Protocol = Http</code>, <code>IsRemote = false</code>, the populated stream metadata from the manifest, and <code>Path</code> pointing at <code>/P2PShare/Stream/{cacheKey}</code>.</li>
+  <li>Jellyfin decides direct play vs. transcode from the supplied stream metadata — no probe against the peer.</li>
+  <li>Jellyfin proxies the client's request to the plugin endpoint, forwarding <code>Range</code>.</li>
+  <li>The plugin finds an empty <code>.part</code>, opens a Range request to the owning peer, writes bytes to the cache <em>and</em> relays them to the client simultaneously.</li>
+  <li>The user is watching within buffer time, while the rest of the file continues to download.</li>
+</ol>
+
+<h3>8.2 Seeking during the first play</h3>
+<ol class="flow">
+  <li>Client seeks; Jellyfin forwards a new <code>Range</code>.</li>
+  <li>If the target region is already cached, the plugin serves it from disk immediately.</li>
+  <li>If not, the plugin issues a targeted Range request to the peer for the missing interval and relays it. The gap is filled without waiting for the linear download to reach that point.</li>
+  <li>Backfill of the skipped region happens opportunistically in the background, so the cache still converges on a complete file.</li>
+</ol>
+<div class="box warn">
+  <span class="t">Honest caveat</span>
+  <p>Seeking far ahead on a slow peer link is inherently slower than seeking locally — the bytes genuinely have to travel. The design goal is that it <em>works correctly and predictably</em>, not that it feels like a local disk. Surface enough state in the UI (buffering indicator) that this is legible rather than mysterious.</p>
+</div>
+
+<h3>8.3 Second play (cached)</h3>
+<ol class="flow">
+  <li>The cached file is complete and hash-verified.</li>
+  <li>The same URL now resolves entirely to local reads: full Range support, instant seeks, no peer traffic.</li>
+  <li>Playback is functionally identical to a local library item, and works with the peer offline.</li>
+</ol>
+
+<h3>8.4 The daily sync</h3>
+<ol class="flow">
+  <li>The scheduled task runs (daily by default, configurable).</li>
+  <li>For each enabled peer: reuse the cached token, or re-authenticate if it has been revoked.</li>
+  <li>Fetch the manifest; update <code>manifest_item</code> and <code>peer_state</code>. Items no longer present are marked stale rather than removed.</li>
+  <li>Optionally prefetch small metadata and artwork so the catalogue browses well while a peer is offline.</li>
+  <li>Record per-peer errors without failing the whole run — one unreachable peer must not block the others.</li>
+</ol>
+
+<!-- ============================================================ -->
+<h2 id="security">9. Security considerations</h2>
+
+<table>
+  <thead><tr><th>Concern</th><th>Mitigation</th></tr></thead>
+  <tbody>
+    <tr><td>Over-broad peer access</td><td>One non-admin user per peer, <code>EnableAllFolders = false</code>, <code>EnabledFolders</code> = the single shared library. The default <code>UserPolicy</code> is permissive, so this must be set explicitly, not left to defaults.</td></tr>
+    <tr><td>Sharing boundary granularity</td><td>Jellyfin grants access per <em>library</em>, with no finer primitive and no "share this folder with user X" concept. Grant an existing library directly, or create a dedicated library containing only the content you want to share. <code>AllowedTags</code> exists as a coarse filter but is metadata-driven and should not be treated as a security boundary.</td></tr>
+    <tr><td>Subtitles in sidecar files</td><td>Only embedded subtitles are shared. A peer's external <code>.srt</code>/<code>.ass</code> files are ignored by the download-while-streaming route. Document this clearly; embed at the source if subtitles matter.</td></tr>
+    <tr><td>Token leakage</td><td>Tokens have <strong>no expiry</strong>. Store them with restrictive file permissions, use TLS between peers, and rotate by changing the peer user's password (which revokes its tokens).</td></tr>
+    <tr><td>Token cannot be individually revoked via API</td><td>There is no per-token revoke endpoint. Recovery is: change the password, or delete/disable the user, both of which revoke tokens. Document this operational reality.</td></tr>
+    <tr><td>Credential reuse across peers</td><td>Distinct username, password and <code>DeviceId</code> per peer. Shared <code>DeviceId</code>s cause token eviction; shared credentials make revocation all-or-nothing.</td></tr>
+    <tr><td>Unprotected plugin routes</td><td>Plugin controllers are not <code>[Authorize]</code> by default. Validate tokens explicitly on every endpoint, including the blob and stream routes.</td></tr>
+    <tr><td>Peer impersonation</td><td>Pin the expected <code>serverId</code> per peer and verify it in the <code>/Info</code> handshake. Optionally pin TLS certificates/fingerprints.</td></tr>
+    <tr><td>Content integrity</td><td>Hash-verify on download completion against the manifest <code>sha256</code>.</td></tr>
+    <tr><td>Resource exhaustion</td><td>Cap concurrent peer uploads and downloads, cap cache size, and rate-limit manifest requests per peer.</td></tr>
+    <tr><td>Malicious manifest</td><td>Treat peer JSON as untrusted: validate schema, bound field lengths, never trust a peer-supplied path (only IDs and hashes are accepted).</td></tr>
+  </tbody>
+</table>
+
+<div class="box bad">
+  <span class="t">Trust model, stated plainly</span>
+  <p>Peers are semi-trusted. A peer you grant access to can read every item in the library you granted, and once bytes are cached on their side you cannot take them back. This is a "share with people you trust" feature. Do not present it as DRM, and make the grant scope obvious in the admin UI at the moment of pairing.</p>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="phases">10. Build phases</h2>
+
+<table>
+  <thead><tr><th>Phase</th><th>Deliverable</th><th>Proves</th></tr></thead>
+  <tbody>
+    <tr><td><strong>0 — Skeleton</strong></td><td>Plugin project, config page, <code>IPluginServiceRegistrator</code>, one authenticated controller. Verify a token from another instance passes and an anonymous request does not.</td><td>Plugin controllers are reachable and auth works.</td></tr>
+    <tr><td><strong>1 — Manifest</strong></td><td>Manifest builder + <code>ManifestController</code> + <code>ManifestSyncTask</code> + local manifest storage.</td><td>Daily pull works; scoped peer user sees only the granted library.</td></tr>
+    <tr><td><strong>2 — Browse</strong></td><td><code>IChannel</code> over manifest data + proxied artwork.</td><td>Remote catalogue renders in the library.</td></tr>
+    <tr><td><strong>3 — Blob serving</strong></td><td><code>BlobController</code> with correct Range semantics against real files.</td><td>Byte serving is correct and probeable.</td></tr>
+    <tr><td><strong>4 — Cache proxy</strong></td><td><code>CacheProxyController</code> + <code>.part</code> management + single-reader fetch. Direct-play a remote item end to end.</td><td>The central risk: download-while-streaming with working seeks.</td></tr>
+    <tr><td><strong>5 — Hardening</strong></td><td>Concurrency coalescing, hash verification, resumability, LRU eviction, offline behaviour, error surfacing.</td><td>It survives a real peer that goes away mid-stream.</td></tr>
+    <tr><td><strong>6 — Polish</strong></td><td>Pairing UI, cache management page, per-peer status, optional prefetch and pinning.</td><td>An admin can run it without reading this document.</td></tr>
+  </tbody>
+</table>
+
+<div class="box info">
+  <span class="t">Sequencing rationale</span>
+  <p>Phase 4 is where the design lives or dies, and phases 0–3 exist to de-risk it cheaply: by the time the proxy is written, authentication, the catalogue, and correct byte serving are all known-good, so any failure is unambiguously in the proxy.</p>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="risks">11. Risks</h2>
+
+<table>
+  <thead><tr><th>Risk</th><th>Severity</th><th>Notes / mitigation</th></tr></thead>
+  <tbody>
+    <tr><td>Concurrent readers of one growing file (client direct play + ffmpeg transcode)</td><td><span class="tag t-no">high</span></td><td>The most likely source of subtle corruption bugs. Requires a real per-key reader coordinator with locking and offset-aware writes. Design for it from the start rather than retrofitting.</td></tr>
+    <tr><td>Seeking mid-download is slow on poor links</td><td><span class="tag t-part">medium</span></td><td>Inherent. Mitigate with buffering UX, background backfill, and optional prefetch of the first N megabytes.</td></tr>
+    <tr><td>DirectStream/remux is disabled in this Jellyfin version</td><td><span class="tag t-part">medium</span></td><td>Playback resolves to either direct play or a full transcode. A remux-only case that would be cheap becomes a real transcode; get the manifest stream metadata right so direct play succeeds whenever it legitimately can.</td></tr>
+    <tr><td>Transcoding also reads the peer URL via ffmpeg</td><td><span class="tag t-part">medium</span></td><td>ffmpeg receives the raw URL and performs its own range requests and seeks. The endpoint must tolerate arbitrary independent read patterns, not just linear ones.</td></tr>
+    <tr><td>Peer offline at play time</td><td><span class="tag t-part">medium</span></td><td>Cached items keep working. Uncached items must fail cleanly and quickly with a clear message, not hang the player.</td></tr>
+    <tr><td>No token expiry</td><td><span class="tag t-part">medium</span></td><td>Operational: rotate via password change. Document it; do not assume revocation is easy per-token.</td></tr>
+    <tr><td>Duplicate content across peers</td><td><span class="tag t-yes">low</span></td><td>Content-hash cache keys dedupe automatically. Different encodes of the same film are different hashes and will cache separately — acceptable.</td></tr>
+    <tr><td>Manifest scale</td><td><span class="tag t-yes">low</span></td><td>A few thousand items is a few MB. Add delta sync only if measurement demands it.</td></tr>
+    <tr><td>Upstream API drift</td><td><span class="tag t-part">medium</span></td><td>Findings here are pinned to <code>248e0db</code>. Notably this version replaced the legacy elevation marker with a role claim, so older plugin examples are misleading. Pin the target Jellyfin version and re-verify on upgrade.</td></tr>
+  </tbody>
+</table>
+
+<!-- ============================================================ -->
+<h2 id="open">12. Decisions &amp; remaining questions</h2>
+
+<h3>Settled</h3>
+<table>
+  <thead><tr><th>Question</th><th>Decision</th><th>Consequence</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>Channel vs. virtual library folder</td>
+      <td><strong>Use <code>IChannel</code></strong></td>
+      <td>Renders in "My Media" alongside real libraries. Label it "Alice's Library" in the UI, never "channel". Keeps peer state out of the local library DB, so a departed peer leaves no orphaned rows.</td>
+    </tr>
+    <tr>
+      <td>Subtitle handling</td>
+      <td><strong>Embedded only; ignore sidecars</strong></td>
+      <td>Subtitles are expected to be muxed into the container (mp4/mkv), so they travel with the file and need no special path. External <code>.srt</code> sidecars on the peer are <em>not</em> shared. Consequence to surface in docs: if you want subtitles shared, embed them at the source.</td>
+    </tr>
+    <tr>
+      <td>Multiple peers holding the same item</td>
+      <td><strong>Pick one, deterministically</strong></td>
+      <td>First reachable peer in configured order serves the whole item. No racing, no load balancing, no mid-stream failover. Content-hash cache key still dedupes the file itself.</td>
+    </tr>
+    <tr>
+      <td>Prefetch</td>
+      <td><strong>None</strong></td>
+      <td>Nothing is fetched except in response to a play. No next-episode preloading, no background mirroring. Storage grows only with what is watched.</td>
+    </tr>
+    <tr>
+      <td>Cache encryption at rest</td>
+      <td><strong>Not worth it</strong></td>
+      <td>Cached media sits in the clear. Encryption would complicate range serving and provide little benefit on a machine the operator already controls.</td>
+    </tr>
+    <tr>
+      <td>Sharing an existing library vs. creating one</td>
+      <td><strong>Either — grant <code>EnabledFolders</code> directly</strong></td>
+      <td>An existing library can be granted as-is. Create a separate library only when you want to share a subset, since grant granularity stops at the library boundary.</td>
+    </tr>
+    <tr>
+      <td>New API surface</td>
+      <td><strong>Two new endpoints only</strong></td>
+      <td>Peer-side <code>/P2PShare/Blob/{itemId}</code> and local <code>/P2PShare/Stream/{cacheKey}</code>. Auth, item listing, metadata and images all reuse existing Jellyfin APIs. Manifest endpoint is optional convenience.</td>
+    </tr>
+  </tbody>
+</table>
+
+<h3>Still open</h3>
+<ul>
+  <li><strong>Manifest endpoint vs. plain <code>GET /Items</code></strong> — a dedicated endpoint is recommended (one round trip, stable schema, can carry the content hash <code>/Items</code> doesn't expose), but worth confirming it earns its keep once the hash question is settled.</li>
+  <li><strong>Where the content hash comes from</strong> — the manifest's <code>sha256</code> is what makes cache identity and dedupe work, but Jellyfin does not store a file hash in its item metadata. The plugin must compute it (at share time, or lazily on first request) and cache the result. Cost and timing need a decision.</li>
+  <li><strong>Whether to allow plugin-level item filtering</strong> on top of the library grant — convenient for "share only tagged items", but it moves a security-relevant boundary into plugin code. Currently leaning toward treating it as a convenience layer only, with the library boundary as the real control.</li>
+  <li><strong>Watch-state write-back</strong> — out of scope. The natural next user request, but it needs conflict resolution and peer write access, both of which the current read-only model avoids entirely.</li>
+  <li><strong>Upgrade re-verification</strong> — findings are pinned to <code>248e0db</code>. This release replaced the legacy elevation marker with a role claim, so older plugin examples mislead. Re-verify on Jellyfin upgrade.</li>
+</ul>
+
+<footer>
+  <p><strong>Basis:</strong> architectural findings verified against <code>jellyfin/jellyfin</code> at commit <code>248e0dbfa8125a092f998a0a8abcf3837a030e9e</code> (Jellyfin 10.10+ master). Key files consulted include <code>Jellyfin.Api/Helpers/FileStreamResponseHelpers.cs</code>, <code>Jellyfin.Api/Helpers/MediaInfoHelper.cs</code>, <code>Emby.Server.Implementations/Library/MediaSourceManager.cs</code>, <code>MediaBrowser.Model/Dlna/StreamBuilder.cs</code>, <code>MediaBrowser.Controller/Streaming/ProgressiveFileStream.cs</code>, <code>src/Jellyfin.LiveTv/Channels/ChannelManager.cs</code>, <code>src/Jellyfin.LiveTv/TunerHosts/SharedHttpStream.cs</code>, and <code>Jellyfin.Server/Extensions/ApiServiceCollectionExtensions.cs</code>.</p>
+  <p>Design document v0.1 — no implementation exists yet. Findings are static analysis; nothing was executed at runtime.</p>
+</footer>
+
+</main>
+</div>
+</body>
+</html>
