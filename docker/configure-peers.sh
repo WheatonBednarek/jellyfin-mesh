@@ -280,7 +280,7 @@ print(json.dumps({
     "CachePath": "",
     "CacheLimitBytes": 21474836480,
     "ImportLibraryId": "00000000-0000-0000-0000-000000000000",
-    "ImportPath": "",
+    "ImportPath": "/storage/imports",
     "EnableNightlyImportSweep": True,
     "ImportDryRun": True,
     "ImportGracePeriod": "00:02:00",

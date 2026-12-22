@@ -32,6 +32,7 @@ public class ServiceRegistrator : IPluginServiceRegistrator
         // Paths and persistence.
         serviceCollection.AddSingleton<PluginPaths>();
         serviceCollection.AddSingleton<StateStore>();
+        serviceCollection.AddSingleton<CachePathResolver>();
 
         // Peer transport and manifest handling.
         serviceCollection.AddSingleton<PeerAccessValidator>();

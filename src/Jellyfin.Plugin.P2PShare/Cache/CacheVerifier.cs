@@ -28,6 +28,7 @@ namespace Jellyfin.Plugin.P2PShare.Cache;
 public sealed class CacheVerifier
 {
     private readonly CacheStore _cacheStore;
+    private readonly CachePathResolver _pathResolver;
     private readonly ILogger<CacheVerifier> _logger;
 
     /// <summary>
@@ -35,9 +36,13 @@ public sealed class CacheVerifier
     /// </summary>
     /// <param name="cacheStore">Cache store.</param>
     /// <param name="logger">Logger.</param>
-    public CacheVerifier(CacheStore cacheStore, ILogger<CacheVerifier> logger)
+    public CacheVerifier(
+        CacheStore cacheStore,
+        CachePathResolver pathResolver,
+        ILogger<CacheVerifier> logger)
     {
         _cacheStore = cacheStore;
+        _pathResolver = pathResolver;
         _logger = logger;
     }
 
@@ -163,12 +168,17 @@ public sealed class CacheVerifier
                     partPath);
             }
 
+            // Record a final path only when the file is genuinely there. Persisting a path that
+            // does not exist poisons every later attempt, because FinalPath takes priority when
+            // choosing where to promote to.
+            var recordedFinalPath = File.Exists(finalPath) ? finalPath : null;
+
             _cacheStore.UpdateCompletion(
                 record.CacheKey,
                 CacheEntryState.Complete,
                 fileBytes,
                 record.TotalBytes,
-                finalPath,
+                recordedFinalPath,
                 actualSha256);
 
             record.State = CacheEntryState.Complete;
@@ -249,21 +259,36 @@ public sealed class CacheVerifier
     /// Every row written by <see cref="CacheStore"/> carries a part path, so this is a fallback for
     /// hand-inserted or migrated rows only.
     /// </remarks>
-    private static string ResolvePartPath(CacheEntryRecord record)
+    private string ResolvePartPath(CacheEntryRecord record)
     {
-        if (!string.IsNullOrEmpty(record.PartPath))
+        // Resolved LIVE, never from record.PartPath.
+        //
+        // PartPath is written into the database when a download starts, so it is a snapshot of a
+        // path the operator can change at any time. Trusting it first meant that moving the cache
+        // directory left every existing row pointing at the old root, and finalize reported
+        // "no file at <old path>" while the bytes sat under the new one. The file stayed .part
+        // forever and was never imported. A derived path does not belong in persistent state.
+        var configuration = Plugin.Instance?.Configuration;
+        if (configuration is not null)
         {
-            return record.PartPath;
+            var live = _pathResolver.GetPartPath(configuration, record.CacheKey);
+            if (File.Exists(live))
+            {
+                return live;
+            }
+
+            if (!string.IsNullOrEmpty(record.PartPath) && File.Exists(record.PartPath))
+            {
+                return record.PartPath;
+            }
+
+            // Name the live location in the error, which is where we actually expect it.
+            return live;
         }
 
-        var directory = Plugin.Instance?.Configuration is { } configuration
-            && !string.IsNullOrWhiteSpace(configuration.CachePath)
-                ? configuration.CachePath
-                : AppContext.BaseDirectory;
-
-        return Path.Combine(
-            directory,
-            string.Create(CultureInfo.InvariantCulture, $"{record.CacheKey}.part"));
+        return !string.IsNullOrEmpty(record.PartPath)
+            ? record.PartPath
+            : Path.Combine(AppContext.BaseDirectory, record.CacheKey + ".part");
     }
 
     /// <summary>
@@ -274,11 +299,21 @@ public sealed class CacheVerifier
     /// <returns>The final path to rename to.</returns>
     private static string ResolveFinalPath(CacheEntryRecord record, string partPath)
     {
-        // A row that already carries a distinct final path keeps it: it was chosen deliberately
-        // (possibly because an earlier rename was blocked and this is the retry), and recomputing
-        // it here could point at a name this file was never published under.
+        // A previously chosen final path is reused only when it sits in the SAME directory as the
+        // file being promoted.
+        //
+        // It is otherwise a stale snapshot: the cache root can be reconfigured, and an earlier
+        // attempt at the old location leaves a FinalPath pointing at a directory that may no
+        // longer exist. Honouring that produced
+        //   DirectoryNotFoundException: Could not find a part of the path '/cache/p2pshare/...'
+        // and the entry kept its .part name forever. Deriving the name from the part path is
+        // always correct, because the part path is resolved live.
         if (record.FinalPath is { Length: > 0 } final
-            && !string.Equals(final, partPath, StringComparison.Ordinal))
+            && !string.Equals(final, partPath, StringComparison.Ordinal)
+            && string.Equals(
+                Path.GetDirectoryName(final),
+                Path.GetDirectoryName(partPath),
+                StringComparison.Ordinal))
         {
             return final;
         }

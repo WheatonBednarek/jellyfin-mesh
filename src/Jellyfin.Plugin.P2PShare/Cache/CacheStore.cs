@@ -81,9 +81,9 @@ public class CacheEntryRecord
 public sealed class CacheStore
 {
     private readonly PluginPaths _paths;
+    private readonly CachePathResolver _pathResolver;
     private readonly StateStore _stateStore;
     private readonly ILogger<CacheStore> _logger;
-
     // One handle per cache key, so all readers of a growing file share a single coordinator
     // (HANDOFF §8: the highest-risk component).
     private readonly ConcurrentDictionary<string, CacheEntryHandle> _handles = new(StringComparer.Ordinal);
@@ -98,9 +98,14 @@ public sealed class CacheStore
     /// <param name="paths">Plugin paths.</param>
     /// <param name="stateStore">State database.</param>
     /// <param name="logger">Logger.</param>
-    public CacheStore(PluginPaths paths, StateStore stateStore, ILogger<CacheStore> logger)
+    public CacheStore(
+        PluginPaths paths,
+        CachePathResolver pathResolver,
+        StateStore stateStore,
+        ILogger<CacheStore> logger)
     {
         _paths = paths;
+        _pathResolver = pathResolver;
         _stateStore = stateStore;
         _logger = logger;
     }
@@ -153,18 +158,19 @@ public sealed class CacheStore
     }
 
     /// <summary>
-    /// Resolves the configured cache directory, falling back inside the plugin data folder.
+    /// Resolves the configured cache directory.
     /// </summary>
     /// <param name="configuration">Plugin configuration.</param>
     /// <returns>The cache directory.</returns>
+    /// <remarks>
+    /// Defaults to a subfolder of Jellyfin's own cache volume, NOT the plugin's configuration
+    /// folder. Cached media is bulk data measured in gigabytes; putting it under
+    /// <c>plugins/configurations</c> means every config backup, sync or snapshot drags the whole
+    /// media cache along with it, and it sits beside the peer credentials in peers.json. The
+    /// cache volume exists for exactly this and is already expected to be disposable.
+    /// </remarks>
     public string ResolveCacheDirectory(PluginConfiguration configuration)
-    {
-        ArgumentNullException.ThrowIfNull(configuration);
-
-        return string.IsNullOrWhiteSpace(configuration.CachePath)
-            ? Path.Combine(_paths.DataFolder, "cache")
-            : configuration.CachePath;
-    }
+        => _pathResolver.Resolve(configuration);
 
     /// <summary>
     /// Reads a cache record, or null when absent.
@@ -322,7 +328,7 @@ public sealed class CacheStore
         CacheEntryState state,
         long bytesPresent,
         long totalBytes,
-        string finalPath,
+        string? finalPath,
         string? sha256)
     {
         ArgumentException.ThrowIfNullOrEmpty(cacheKey);

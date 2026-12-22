@@ -30,13 +30,16 @@ services:
       JELLYFIN_HTTPS_PORT: "18920"
       # Ports are bound in config/system.xml at first start; see docker/entrypoint.sh.
       JELLYFIN_DATA_DIR: /config
-      JELLYFIN_CACHE_DIR: /cache
+      JELLYFIN_CACHE_DIR: /storage/cache
       JELLYFIN_CONFIG_DIR: /config/config
       JELLYFIN_LOG_DIR: /config/log
     volumes:
       - ./data/alice/config:/config
-      - ./data/alice/cache:/cache
+      # Cache and imports share ONE mount: a hardlink across separate bind mounts fails with
+      # EXDEV even when df reports the same device, turning every import into a full copy.
+      - ./data/alice/storage:/storage
       # Real movies from gift/. Alice owns the Mad Max trilogy.
+      # Where completed peer downloads are imported into a real library.
       - ../gift/Mad Max(1979):/media/alice/Mad Max (1979):ro
       - "../gift/Mad Max 2 The Road Warrior (1981):/media/alice/Mad Max 2 The Road Warrior (1981):ro"
       - "../gift/Mad Max Beyond Thunderdome(1985):/media/alice/Mad Max Beyond Thunderdome (1985):ro"
@@ -63,12 +66,12 @@ services:
       JELLYFIN_HTTP_PORT: "18097"
       JELLYFIN_HTTPS_PORT: "18921"
       JELLYFIN_DATA_DIR: /config
-      JELLYFIN_CACHE_DIR: /cache
+      JELLYFIN_CACHE_DIR: /storage/cache
       JELLYFIN_CONFIG_DIR: /config/config
       JELLYFIN_LOG_DIR: /config/log
     volumes:
       - ./data/bob/config:/config
-      - ./data/bob/cache:/cache
+      - ./data/bob/storage:/storage
       # Bob owns the other three.
       - "../gift/Little Fockers (2010):/media/bob/Little Fockers (2010):ro"
       - "../gift/Meet the Parents (2000):/media/bob/Meet the Parents (2000):ro"

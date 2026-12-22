@@ -168,7 +168,26 @@ public sealed class CacheEntryHandle : IAsyncDisposable
     /// </remarks>
     private FileStream GetOrCreateWriter()
     {
-        _file ??= new FileStream(
+        if (_file is not null)
+        {
+            return _file;
+        }
+
+        // Create the containing directory here, not only in the cache store.
+        //
+        // The store creates it when a handle is first built, but the directory can disappear
+        // afterwards — an operator clearing the cache volume, a container restart with a fresh
+        // bind mount, a resume against a stale database row. Opening then fails with
+        // FileNotFoundException from deep inside the download path, which surfaces to the user as
+        // "the peer could not supply this item" and looks like a peer fault. Creating it at the
+        // point of use makes the writer self-sufficient.
+        var directory = Path.GetDirectoryName(PartPath);
+        if (!string.IsNullOrEmpty(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        _file = new FileStream(
             PartPath,
             FileMode.OpenOrCreate,
             FileAccess.ReadWrite,

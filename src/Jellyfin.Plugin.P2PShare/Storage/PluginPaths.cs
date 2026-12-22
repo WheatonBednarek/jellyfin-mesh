@@ -23,15 +23,24 @@ public sealed class PluginPaths
         DataFolder = Path.Combine(applicationPaths.PluginConfigurationsPath, PluginName);
         Directory.CreateDirectory(DataFolder);
 
+        // Bulk media goes under Jellyfin's cache volume, not the config folder. See
+        // CacheStore.ResolveCacheDirectory for why.
+        CacheFolder = applicationPaths.CachePath;
+
         // peers.json is the only place secrets are stored (HANDOFF §9).
         ConfigFilePath = Path.Combine(DataFolder, "peers.json");
         DatabasePath = Path.Combine(DataFolder, "state.db");
     }
 
     /// <summary>
-    /// Gets the plugin data folder.
+    /// Gets the plugin data folder (configuration and small state only).
     /// </summary>
     public string DataFolder { get; }
+
+    /// <summary>
+    /// Gets Jellyfin's cache volume, where bulk media is stored.
+    /// </summary>
+    public string CacheFolder { get; }
 
     /// <summary>
     /// Gets the path of <c>peers.json</c>.

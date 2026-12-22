@@ -217,21 +217,45 @@ public sealed class ImportService
             return false;
         }
 
-        if (HardLink.CanLinkInto(source, plan.DestinationFolder))
+        // Try the link, and fall back to a copy if it genuinely fails.
+        //
+        // The result MUST be checked. Calling TryCreate and ignoring its return value meant a
+        // failed link still logged success, marked the row imported, and left no file at all —
+        // the item then vanished from every retry because "imported" is permanent. Preferring the
+        // real attempt over a separate probe also removes a race: the probe creates and deletes a
+        // file, and the link can still fail afterwards.
+        var linked = HardLink.TryCreate(plan.DestinationPath, source);
+
+        if (linked && File.Exists(plan.DestinationPath))
         {
-            HardLink.TryCreate(plan.DestinationPath, source);
             _logger.LogInformation("Hardlinked {Name} into {Path}", stored.Name, plan.DestinationPath);
         }
         else
         {
-            // Cross-device: copy, and keep the cache file. Never move — an in-flight stream
-            // holds this path (HANDOFF §6.3).
+            // Cross-device, or the link was refused. Copy instead, and keep the cache file: an
+            // in-flight stream may still hold that path (HANDOFF §6.3), and the cache is what
+            // makes the item playable if the peer disappears.
             _logger.LogInformation(
-                "Cannot hardlink {Name} (cross-device); copying to {Path}",
+                "Could not hardlink {Name} (target may be on another filesystem); copying to {Path}",
                 stored.Name,
                 plan.DestinationPath);
 
             await CopyFileAsync(source, plan.DestinationPath, cancellationToken).ConfigureAwait(false);
+        }
+
+        // Only claim success once the bytes are genuinely at the destination. Marking a failed
+        // import as done is worse than not importing, because nothing will ever retry it.
+        if (!File.Exists(plan.DestinationPath))
+        {
+            _logger.LogError(
+                "Import of {Name} reported success but no file exists at {Path}; leaving it unimported so the sweep retries",
+                stored.Name,
+                plan.DestinationPath);
+
+            await RecordPlanAsync(cacheKey, plan.DestinationPath, stored.PeerServerId, "failed", "No file was created at the destination.")
+                .ConfigureAwait(false);
+
+            return false;
         }
 
         await MarkImportedAsync(cacheKey).ConfigureAwait(false);

@@ -70,6 +70,8 @@ public sealed class StreamCoordinator
     private readonly CacheStore _cacheStore;
     private readonly CacheVerifier _verifier;
     private readonly PeerClientFactory _clientFactory;
+
+    private readonly Import.ImportService _importService;
     private readonly ILogger<StreamCoordinator> _logger;
 
     /// <summary>
@@ -78,16 +80,22 @@ public sealed class StreamCoordinator
     /// <param name="cacheStore">Cache store.</param>
     /// <param name="verifier">Completion verifier and promoter.</param>
     /// <param name="clientFactory">Peer client factory.</param>
+    /// <param name="importService">
+    /// Used to import a download the moment it completes. ImportService does not depend on this
+    /// type, so a direct reference is safe and is clearer than resolving it from the container.
+    /// </param>
     /// <param name="logger">Logger.</param>
     public StreamCoordinator(
         CacheStore cacheStore,
         CacheVerifier verifier,
         PeerClientFactory clientFactory,
+        Import.ImportService importService,
         ILogger<StreamCoordinator> logger)
     {
         _cacheStore = cacheStore;
         _verifier = verifier;
         _clientFactory = clientFactory;
+        _importService = importService;
         _logger = logger;
     }
 
@@ -201,9 +209,15 @@ public sealed class StreamCoordinator
             var present = handle.BytesPresent;
             var total = handle.TotalBytes > 0 ? handle.TotalBytes : item.SizeBytes;
 
-            var state = total > 0 && present >= total
-                ? CacheEntryState.Complete
-                : CacheEntryState.Partial;
+            // Always Partial, even when every byte has arrived.
+            //
+            // Complete means "hash verified and promoted off .part", and only
+            // CacheVerifier.FinalizeAsync may assert that. Marking it Complete here on byte count
+            // alone made TryFinalizeAsync skip its own work — it returns early for a Complete
+            // record — so the file stayed named .part forever and was never imported. Observed
+            // exactly that: a 1.5 GB file, byte-complete, permanently .part, with the database
+            // insisting it was done.
+            var state = CacheEntryState.Partial;
 
             await _cacheStore.UpsertAsync(
                 handle.CacheKey,
@@ -243,7 +257,19 @@ public sealed class StreamCoordinator
             }
 
             var record = await _cacheStore.GetRecordAsync(handle.CacheKey).ConfigureAwait(false);
-            if (record is null || record.State == CacheEntryState.Complete)
+            if (record is null)
+            {
+                return;
+            }
+
+            // "Complete" alone is not proof the work is done — a row can claim Complete while the
+            // file is still named .part, if an older build recorded it on byte count. Treat a
+            // missing final path as unfinished so the promotion still happens.
+            var alreadyPromoted = record.State == CacheEntryState.Complete
+                && record.FinalPath is { Length: > 0 }
+                && File.Exists(record.FinalPath);
+
+            if (alreadyPromoted)
             {
                 return;
             }
@@ -259,6 +285,17 @@ public sealed class StreamCoordinator
                 "Cache entry {Key} finalized as {State}",
                 handle.CacheKey,
                 finalized.State);
+
+            // Import as soon as the bytes are verified and complete, rather than waiting for
+            // playback to stop or the 03:00 sweep. The watch-stop trigger fires when the USER
+            // stops, which is not when the download finishes, so an item left playing or a
+            // download completing after the user walks away would sit in the cache indefinitely
+            // and only appear in the library the next night. Importing here makes "watch it and
+            // it joins your library" happen while the user is still watching.
+            if (finalized.State == CacheEntryState.Complete)
+            {
+                await TryImportAsync(handle.CacheKey, cancellationToken).ConfigureAwait(false);
+            }
         }
         catch (OperationCanceledException)
         {
@@ -318,6 +355,16 @@ public sealed class StreamCoordinator
                             (int)Math.Min(want, int.MaxValue),
                             ct),
                         CancellationToken.None).ConfigureAwait(false);
+
+                    // Finalize HERE as well as on the foreground path.
+                    //
+                    // A download is usually completed by this background prefetch, not by the
+                    // request the user made: the foreground returns as soon as the bytes it asked
+                    // for have arrived, and the read-ahead finishes the rest. Without this call
+                    // the file sits complete on disk but still named .part, never promoted and
+                    // never imported — which is exactly what was observed, with three fully
+                    // downloaded films stuck as .part files.
+                    await TryFinalizeAsync(handle, item, CancellationToken.None).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
@@ -325,6 +372,41 @@ public sealed class StreamCoordinator
                 }
             },
             CancellationToken.None);
+    }
+
+    /// <summary>
+    /// Imports a just-completed cache entry into the library, if import is configured.
+    /// </summary>
+    /// <param name="cacheKey">The cache key.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>A task.</returns>
+    /// <remarks>
+    /// Failures are logged and swallowed: an import that cannot proceed (no import folder, dry
+    /// run enabled, size cap exceeded, still being watched) is a normal outcome, and it must never
+    /// disturb playback that has already succeeded. The nightly sweep remains the backstop.
+    /// </remarks>
+    private async Task TryImportAsync(string cacheKey, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var configuration = Plugin.Instance?.Configuration;
+            if (configuration is null || string.IsNullOrWhiteSpace(configuration.ImportPath))
+            {
+                return;
+            }
+
+            await _importService
+                .TryImportAsync(configuration, cacheKey, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Eager import failed for {Key}; the nightly sweep will retry", cacheKey);
+        }
     }
 
     /// <summary>
