@@ -30,4 +30,24 @@
     <ProjectReference Include="../../src/Jellyfin.Plugin.P2PShare/Jellyfin.Plugin.P2PShare.csproj" />
   </ItemGroup>
 
+
+  <!--
+    The plugin project deliberately prunes Jellyfin's own assemblies from its build output so
+    they are never duplicated into a running server. The test host, however, must LOAD them to
+    reflect over controllers and construct the DI container.
+
+    Referencing them explicitly (rather than copying files next to the test binary) is what
+    makes them resolvable: the .NET host resolves assemblies via the test project's .deps.json,
+    and a file that is merely present in the output directory is invisible to it. That was the
+    cause of the FileNotFoundException seen before this was changed.
+
+    PrivateAssets=all keeps these out of any downstream consumer; ExcludeAssets=runtime is NOT
+    used here because the test host genuinely needs them at run time.
+  -->
+  <ItemGroup>
+    <PackageReference Include="Jellyfin.Common" Version="12.4.0" />
+    <PackageReference Include="Jellyfin.Controller" Version="12.4.0" />
+    <PackageReference Include="Jellyfin.Model" Version="12.4.0" />
+  </ItemGroup>
+
 </Project>

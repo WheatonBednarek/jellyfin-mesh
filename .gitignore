@@ -7,3 +7,5 @@ obj/
 .dotnet-runtime/
 dist/
 build/
+docker/data/
+docker/p2p-tokens.env

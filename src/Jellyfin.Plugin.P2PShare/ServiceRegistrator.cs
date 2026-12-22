@@ -1,11 +1,13 @@
 using System;
 using Jellyfin.Plugin.P2PShare.Cache;
+using Jellyfin.Plugin.P2PShare.Channel;
 using Jellyfin.Plugin.P2PShare.Import;
 using Jellyfin.Plugin.P2PShare.Manifest;
 using Jellyfin.Plugin.P2PShare.Peers;
 using Jellyfin.Plugin.P2PShare.Storage;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller;
+using MediaBrowser.Controller.Channels;
 using MediaBrowser.Controller.Plugins;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -32,6 +34,7 @@ public class ServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<StateStore>();
 
         // Peer transport and manifest handling.
+        serviceCollection.AddSingleton<PeerAccessValidator>();
         serviceCollection.AddSingleton<PeerAuthenticator>();
         serviceCollection.AddSingleton<PeerClientFactory>();
         serviceCollection.AddSingleton<ManifestCache>();
@@ -51,6 +54,20 @@ public class ServiceRegistrator : IPluginServiceRegistrator
         // Import layer.
         serviceCollection.AddSingleton<ImportPlanner>();
         serviceCollection.AddSingleton<ImportService>();
+
+        // Remote items surface through a channel.
+        //
+        // Registering the concrete type is NOT enough. In Jellyfin 12.x, ChannelManager takes
+        // IEnumerable<IChannel> by constructor injection
+        // (src/Jellyfin.LiveTv/Channels/ChannelManager.cs:81), so the implementation must be
+        // registered AGAINST the IChannel service type to be discovered. Registering only
+        // PeerChannel leaves "My Media" empty with no error anywhere.
+        //
+        // IRequiresMediaInfoCallback is registered separately because ChannelManager resolves
+        // that capability by its own interface, not through IChannel.
+        serviceCollection.AddSingleton<PeerChannel>();
+        serviceCollection.AddSingleton<IChannel>(sp => sp.GetRequiredService<PeerChannel>());
+        serviceCollection.AddSingleton<IRequiresMediaInfoCallback>(sp => sp.GetRequiredService<PeerChannel>());
 
         // Background work.
         serviceCollection.AddHostedService<PlaybackStopWatcher>();

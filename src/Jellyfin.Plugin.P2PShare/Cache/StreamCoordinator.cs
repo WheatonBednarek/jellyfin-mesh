@@ -125,6 +125,12 @@ public sealed class StreamCoordinator
                 (from, want, ct) => FetchIntoCacheAsync(configuration, peer, item, handle, from, (int)Math.Min(want, int.MaxValue), ct),
                 cancellationToken).ConfigureAwait(false);
 
+            // Record progress so the entry exists in the database. Without this the cache file
+            // grows on disk with no row describing it: completeness is never detected, promotion
+            // never runs, eviction cannot see it, and a restart forgets it entirely.
+            // Verified at runtime: a full 2.7 GB .part file with an empty cache_entry table.
+            await PersistProgressAsync(configuration, handle, item).ConfigureAwait(false);
+
             // If that fill completed the file, verify and promote it now. Doing it here — rather
             // than only in the nightly sweep — means a watched item becomes a normal cache entry
             // (hash-verified, renamed off .part) as soon as it is fully downloaded.
@@ -136,6 +142,45 @@ public sealed class StreamCoordinator
 
         // Release the reader registration when the response finishes with this stream.
         return new RangeStream(stream, handle, effectiveLength, total);
+    }
+
+    /// <summary>
+    /// Writes the current progress of a cache entry to the state database.
+    /// </summary>
+    /// <param name="configuration">Plugin configuration.</param>
+    /// <param name="handle">The entry handle.</param>
+    /// <param name="item">The manifest item.</param>
+    /// <returns>A task.</returns>
+    /// <remarks>
+    /// HANDOFF §6.2: the <c>.part</c> file's length IS the contiguous extent, so resumability
+    /// needs no separate index — but the row must still exist, or nothing downstream (completion,
+    /// eviction, import, restart recovery) can see the entry at all.
+    /// </remarks>
+    private async Task PersistProgressAsync(
+        PluginConfiguration configuration,
+        CacheEntryHandle handle,
+        ManifestItem item)
+    {
+        try
+        {
+            var present = handle.BytesPresent;
+            var total = handle.TotalBytes > 0 ? handle.TotalBytes : item.SizeBytes;
+
+            var state = total > 0 && present >= total
+                ? CacheEntryState.Complete
+                : CacheEntryState.Partial;
+
+            await _cacheStore.UpsertAsync(
+                handle.CacheKey,
+                state,
+                present,
+                total > 0 ? total : -1).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            // Never fail playback because bookkeeping could not be written.
+            _logger.LogWarning(ex, "Could not record cache progress for {Key}", handle.CacheKey);
+        }
     }
 
     /// <summary>

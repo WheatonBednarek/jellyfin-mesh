@@ -1,5 +1,6 @@
 using System;
 using System.Globalization;
+using System.Linq;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -127,6 +128,21 @@ public class PeerBlobController : ControllerBase
     /// </summary>
     /// <param name="item">The item to test.</param>
     /// <returns>True when the item is shareable.</returns>
+    /// <remarks>
+    /// <para>
+    /// Uses <c>ILibraryManager.GetCollectionFolders</c>, which is how Jellyfin's own
+    /// <c>BaseItem.IsVisible(User)</c> resolves an item to the libraries it belongs to
+    /// (MediaBrowser.Controller/Entities/BaseItem.cs:1596). Walking <c>GetParent()</c> instead
+    /// does NOT work in Jellyfin 12.x: for an item at
+    /// <c>/media/bob/The Holdovers (2023)/The Holdovers (2023).mp4</c> the parent chain is
+    /// <c>movie -> bob -> root</c>, and the granted library id
+    /// (<c>/config/root/default/Movies</c>) never appears in it. That mismatch silently refused
+    /// every legitimate byte request with a 403 the peer could not explain.
+    /// </para>
+    /// <para>
+    /// The path prefix is kept as a secondary signal for items with no collection folder.
+    /// </para>
+    /// </remarks>
     private bool IsInSharedLibrary(MediaBrowser.Controller.Entities.BaseItem item)
     {
         var shared = _configuration.Share.LibraryIds;
@@ -135,17 +151,43 @@ public class PeerBlobController : ControllerBase
             return false;
         }
 
-        // Walk up to the owning top-level folder and compare ids.
-        var current = item;
-        while (current is not null)
+        try
         {
-            if (shared.Contains(current.Id))
+            var folders = _libraryManager.GetCollectionFolders(item);
+            if (folders.Any(folder => shared.Contains(folder.Id)))
             {
                 return true;
             }
-
-            current = current.GetParent();
         }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not resolve collection folders for item {ItemId}", item.Id);
+        }
+
+        // Fallback: compare against each library's own filesystem path.
+        if (item.Path is { Length: > 0 } itemPath)
+        {
+            foreach (var libraryId in shared)
+            {
+                var libraryFolder = _libraryManager.GetItemById(libraryId);
+                if (libraryFolder is not MediaBrowser.Controller.Entities.Folder folder || folder.Path is not { Length: > 0 } libraryPath)
+                {
+                    continue;
+                }
+
+                var normalized = libraryPath.TrimEnd(System.IO.Path.DirectorySeparatorChar);
+                if (itemPath.StartsWith(normalized, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+        }
+
+        _logger.LogWarning(
+            "Item {ItemId} ({Path}) is not inside a shared library. Shared ids: {Shared}",
+            item.Id,
+            item.Path,
+            string.Join(", ", shared));
 
         return false;
     }

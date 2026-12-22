@@ -1,0 +1,87 @@
+# P2P Share two-peer test rig.
+#
+# Two independent Jellyfin 12.4 instances ("alice" and "bob") with the plugin installed,
+# each with its own config/cache/media. They are meant to share media with each other.
+#
+# PORTS: 8096 is already in use on this host by an unrelated service, so the rig deliberately
+# uses 18096/18097 instead of Jellyfin's default.
+#
+# NETWORKING NOTE: this rig uses host networking with distinct ports rather than a user-defined
+# bridge. The sandbox this was authored in cannot create veth pairs, and host networking is also
+# the honest topology for this plugin anyway: HANDOFF §2 makes "peers must be mutually reachable"
+# an explicit non-goal-defying requirement, so testing over real sockets on distinct ports
+# exercises exactly what production does.
+#
+#   alice -> http://127.0.0.1:18096
+#   bob   -> http://127.0.0.1:18097
+#
+# Usage:
+#   docker compose -f docker/docker-compose.yml up -d
+#   docker compose -f docker/docker-compose.yml logs -f alice
+#   docker compose -f docker/docker-compose.yml down -v
+
+services:
+  alice:
+    image: jellyfin/jellyfin:12.4
+    container_name: p2p-alice
+    network_mode: host
+    environment:
+      JELLYFIN_HTTP_PORT: "18096"
+      JELLYFIN_HTTPS_PORT: "18920"
+      # Ports are bound in config/system.xml at first start; see docker/entrypoint.sh.
+      JELLYFIN_DATA_DIR: /config
+      JELLYFIN_CACHE_DIR: /cache
+      JELLYFIN_CONFIG_DIR: /config/config
+      JELLYFIN_LOG_DIR: /config/log
+    volumes:
+      - ./data/alice/config:/config
+      - ./data/alice/cache:/cache
+      # Real movies from gift/. Alice owns the Mad Max trilogy.
+      - ../gift/Mad Max(1979):/media/alice/Mad Max (1979):ro
+      - "../gift/Mad Max 2 The Road Warrior (1981):/media/alice/Mad Max 2 The Road Warrior (1981):ro"
+      - "../gift/Mad Max Beyond Thunderdome(1985):/media/alice/Mad Max Beyond Thunderdome (1985):ro"
+      - ./data/alice/plugins:/config/plugins
+      - ./entrypoint.sh:/entrypoint-p2p.sh:ro
+      # Mount the built assembly directly: the image has no unzip/python to extract a zip.
+      - ../src/Jellyfin.Plugin.P2PShare/bin/Release/net10.0:/tmp/plugin:ro
+    entrypoint: ["/bin/sh", "/entrypoint-p2p.sh"]
+    healthcheck:
+      # Host networking means both instances share the host's loopback, so checking "something
+      # answers on my port" is not enough. Confirm the engine's own log shows a successful bind.
+      test: ["CMD-SHELL", "grep -q 'Startup complete' /config/log/*.log 2>/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 40s
+    restart: unless-stopped
+
+  bob:
+    image: jellyfin/jellyfin:12.4
+    container_name: p2p-bob
+    network_mode: host
+    environment:
+      JELLYFIN_HTTP_PORT: "18097"
+      JELLYFIN_HTTPS_PORT: "18921"
+      JELLYFIN_DATA_DIR: /config
+      JELLYFIN_CACHE_DIR: /cache
+      JELLYFIN_CONFIG_DIR: /config/config
+      JELLYFIN_LOG_DIR: /config/log
+    volumes:
+      - ./data/bob/config:/config
+      - ./data/bob/cache:/cache
+      # Bob owns the other three.
+      - "../gift/Little Fockers (2010):/media/bob/Little Fockers (2010):ro"
+      - "../gift/Meet the Parents (2000):/media/bob/Meet the Parents (2000):ro"
+      - "../gift/The Holdovers (2023):/media/bob/The Holdovers (2023):ro"
+      - ./data/bob/plugins:/config/plugins
+      - ./entrypoint.sh:/entrypoint-p2p.sh:ro
+      # Mount the built assembly directly: the image has no unzip/python to extract a zip.
+      - ../src/Jellyfin.Plugin.P2PShare/bin/Release/net10.0:/tmp/plugin:ro
+    entrypoint: ["/bin/sh", "/entrypoint-p2p.sh"]
+    healthcheck:
+      test: ["CMD-SHELL", "grep -q 'Startup complete' /config/log/*.log 2>/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 40s
+    restart: unless-stopped

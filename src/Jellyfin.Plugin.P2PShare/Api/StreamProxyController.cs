@@ -161,7 +161,14 @@ public class StreamProxyController : ControllerBase
                 Response.Headers[HeaderNames.AcceptRanges] = "bytes";
             }
 
-            return new FileStreamResult(range.Stream, contentTypeResolved);
+            // No explicit range: expose the whole remaining entity. When the total is known the
+            // wrapper pins Content-Length to it; when it is not, the stream length stays unknown and
+            // ASP.NET falls back to chunked transfer, which is correct for a growing file.
+            var wholeStream = total > 0
+                ? new LengthLimitedStream(range.Stream, total - offset)
+                : range.Stream;
+
+            return new FileStreamResult(wholeStream, contentTypeResolved);
         }
 
         // Partial content. Emit explicit, truthful headers: Jellyfin relays these verbatim and
@@ -187,7 +194,14 @@ public class StreamProxyController : ControllerBase
                 $"bytes {offset}-{end}/*");
         }
 
-        return new FileStreamResult(range.Stream, contentTypeResolved);
+        // Expose exactly the requested range. Without this, ASP.NET derives Content-Length from the
+        // underlying file (which the coordinator reads ahead of), so a 1 KiB request advertised a
+        // megabyte and the headers stopped being truthful.
+        var limited = end >= offset
+            ? new LengthLimitedStream(range.Stream, end - offset + 1)
+            : range.Stream;
+
+        return new FileStreamResult(limited, contentTypeResolved);
     }
 
     /// <summary>

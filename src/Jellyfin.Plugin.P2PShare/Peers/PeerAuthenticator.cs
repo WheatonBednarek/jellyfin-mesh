@@ -92,7 +92,7 @@ public sealed class PeerAuthenticator
             }
 
             var payload = await response.Content
-                .ReadFromJsonAsync<AuthResult>(cancellationToken)
+                .ReadFromJsonAsync<AuthResult>(JsonOptions, cancellationToken)
                 .ConfigureAwait(false);
 
             var token = payload?.AccessToken;
@@ -126,8 +126,26 @@ public sealed class PeerAuthenticator
 
     private sealed class UserDto
     {
-        public Guid Id { get; set; }
+        /// <summary>
+        /// Gets or sets the user id.
+        /// </summary>
+        /// <remarks>
+        /// Held as a string, not a Guid: Jellyfin serialises ids in the 32-character "N" form
+        /// (no dashes), which System.Text.Json refuses to convert to Guid and throws on —
+        /// "The JSON value could not be converted to System.Guid. Path: $.User.Id". Verified in
+        /// the container.
+        /// </remarks>
+        public string? Id { get; set; }
 
         public string? Name { get; set; }
     }
+
+    /// <summary>
+    /// JSON options for peer responses.
+    /// </summary>
+    /// <remarks>
+    /// Web defaults give case-insensitive matching, which matters because Jellyfin's own casing
+    /// is not guaranteed to match these property names.
+    /// </remarks>
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 }

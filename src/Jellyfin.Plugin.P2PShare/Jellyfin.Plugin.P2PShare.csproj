@@ -10,8 +10,13 @@
     <AssemblyName>Jellyfin.Plugin.P2PShare</AssemblyName>
     <RootNamespace>Jellyfin.Plugin.P2PShare</RootNamespace>
     <Version>0.1.0.0</Version>
-    <!-- Jellyfin loads the plugin assembly from the server; never copy server refs locally. -->
-    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+    <!--
+      Jellyfin loads the plugin into its own process and already provides every server assembly,
+      so Jellyfin.* references must never be copied locally. Third-party dependencies that the
+      server does NOT provide (SQLite) must be copied, or the plugin fails at runtime with a
+      missing-assembly error. The pruning below expresses exactly that split.
+    -->
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
   </PropertyGroup>
 
   <ItemGroup>
@@ -39,4 +44,81 @@
     <!-- The config page is served as an embedded resource (HANDOFF §10 phase 7). -->
     <EmbeddedResource Include="Configuration/configPage.html" />
   </ItemGroup>
+
+  <Target Name="P2PShareTrimServerAssemblies" AfterTargets="Build">
+    <!--
+      With CopyLocalLockFileAssemblies on, the output also collects Jellyfin's own assemblies
+      (MediaBrowser.*, Jellyfin.*, and their transitive Microsoft.Extensions/ASP.NET deps).
+      Loading duplicate copies of those into the server process causes type-identity failures
+      and version conflicts, so drop everything the server already provides and keep only the
+      plugin plus its genuine third-party runtime dependencies.
+    -->
+    <ItemGroup>
+      <!--
+        NOTE: the plugin's own assembly is named Jellyfin.Plugin.P2PShare.dll, so a naive
+        "Jellyfin.*.dll" glob deletes the plugin itself. The Exclude on the item below is what
+        keeps it; the RemoveDuplicates/condition pair is intentionally avoided in favour of an
+        explicit exclusion list so this stays reviewable.
+      -->
+      <P2PShareToDelete Include="$(OutputPath)MediaBrowser.*.dll" />
+      <P2PShareToDelete Include="$(OutputPath)Jellyfin.*.dll"
+                        Exclude="$(OutputPath)Jellyfin.Plugin.P2PShare.dll" />
+      <P2PShareToDelete Include="$(OutputPath)Microsoft.Extensions.*.dll" />
+      <P2PShareToDelete Include="$(OutputPath)Microsoft.AspNetCore.*.dll" />
+      <P2PShareToDelete Include="$(OutputPath)Microsoft.Net.Http.Headers.dll" />
+      <P2PShareToDelete Include="$(OutputPath)System.Threading.Tasks.Dataflow.dll" />
+      <P2PShareToDelete Include="$(OutputPath)BitFaster.Caching.dll" />
+      <P2PShareToDelete Include="$(OutputPath)Microsoft.IdentityModel.*.dll" />
+      <P2PShareToDelete Include="$(OutputPath)System.IdentityModel.*.dll" />
+      <P2PShareToDelete Include="$(OutputPath)Swashbuckle.*.dll" />
+      <P2PShareToDelete Include="$(OutputPath)Newtonsoft.Json.dll" />
+
+      <!--
+        SQLitePCLRaw ships a managed "SQLite" shim that Jellyfin already loads its own copy of;
+        keeping ours would create a duplicate provider. The raw interop + native libs are kept,
+        because the server does not provide those.
+      -->
+      <P2PShareToDelete Include="$(OutputPath)SQLite.dll" />
+    </ItemGroup>
+    <Delete Files="@(P2PShareToDelete)" ContinueOnError="true" />
+
+    <!-- Fail the build loudly if the plugin assembly did not survive pruning. -->
+    <Error Condition="!Exists('$(OutputPath)Jellyfin.Plugin.P2PShare.dll')"
+           Text="P2PShare: the plugin assembly was deleted by dependency pruning — check P2PShareTrimServerAssemblies." />
+    <Message Importance="high" Text="P2PShare: pruned server assemblies; plugin + third-party deps kept" />
+  </Target>
+
+  <!--
+    Flatten the native SQLite library.
+
+    SQLitePCLRaw ships a `runtimes/<rid>/native/` tree containing native binaries for EVERY
+    platform. Jellyfin's PluginManager enumerates `*.dll` under the plugin folder with
+    SearchOption.AllDirectories (Emby.Server.Implementations/Plugins/PluginManager.cs:895) and
+    tries to load each one as a managed assembly. The first Windows native library it reaches
+    throws BadImageFormatException ("Bad IL format") and the manager DISABLES THE ENTIRE PLUGIN.
+    Verified at runtime: controllers returned 404 and the log showed exactly that error.
+
+    So the plugin must ship only the Linux native library it actually needs, placed at the root
+    next to the managed assembly, and the runtimes/ tree must be removed.
+  -->
+  <Target Name="P2PShareFlattenNativeSqlite" AfterTargets="P2PShareTrimServerAssemblies">
+    <ItemGroup>
+      <!-- The container and any typical Jellyfin host is Linux x64. -->
+      <P2PShareNativeToKeep Include="$(OutputPath)runtimes/linux-x64/native/libe_sqlite3.so" />
+      <P2PShareNativeTreeToDelete Include="$(OutputPath)runtimes" />
+    </ItemGroup>
+
+    <Copy SourceFiles="@(P2PShareNativeToKeep)"
+          DestinationFolder="$(OutputPath)"
+          Condition="Exists('%(P2PShareNativeToKeep.FullPath)')"
+          SkipUnchangedFiles="true" />
+
+    <!-- Only remove the tree if we actually captured the library we need. -->
+    <RemoveDir Directories="@(P2PShareNativeTreeToDelete)"
+               Condition="Exists('$(OutputPath)libe_sqlite3.so')" />
+
+    <Error Condition="!Exists('$(OutputPath)libe_sqlite3.so')"
+           Text="P2PShare: libe_sqlite3.so was not produced; the plugin would fail at runtime when SQLite is first used. Check the SQLitePCLRaw.lib.e_sqlite3 package layout." />
+    <Message Importance="high" Text="P2PShare: flattened native SQLite; removed multi-RID runtimes/ tree" />
+  </Target>
 </Project>
