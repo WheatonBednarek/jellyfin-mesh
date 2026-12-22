@@ -1,4 +1,5 @@
 using System;
+using Jellyfin.Plugin.P2PShare.Cache;
 using Jellyfin.Plugin.P2PShare.Import;
 using Jellyfin.Plugin.P2PShare.Manifest;
 using Xunit;
@@ -236,5 +237,65 @@ public class ImportPlannerTests
         var plan = _planner.Plan(item, "key", _source, "/media");
 
         Assert.False(plan.IsActionable);
+    }
+}
+
+/// <summary>
+/// Tests for the media source identity mapping.
+/// </summary>
+/// <remarks>
+/// Clients echo <c>MediaSourceInfo.Id</c> back as <c>MediaSourceId</c>, and Jellyfin parses that
+/// value with <c>Guid.Parse</c> in two places
+/// (Jellyfin.Api/Helpers/StreamingHelpers.cs:135 and DynamicHlsHelper.cs:337). Supplying the raw
+/// 64-character cache key there threw "Guid should contain 32 digits with 4 dashes" and playback
+/// failed with a fatal player error on the HLS path. These tests pin the requirement that the id
+/// is always a parseable Guid, and that it is stable.
+/// </remarks>
+public class MediaSourceIdentityTests
+{
+    private const string SampleKey = "ccb8eca294f69b7e4ba5243236e9b95803d88c735363d2925017c00de92d19ce";
+
+    [Fact]
+    public void ProducesAParseableGuid()
+    {
+        var id = MediaSourceIdentity.ToMediaSourceId(SampleKey);
+
+        // The exact requirement Jellyfin imposes when a client echoes the id back.
+        Assert.True(Guid.TryParse(id.ToString("N"), out _));
+        Assert.True(Guid.TryParse(id.ToString("D"), out _));
+        Assert.NotEqual(Guid.Empty, id);
+    }
+
+    [Fact]
+    public void IsDeterministic()
+    {
+        // Must survive a restart, and must match on every peer, or a resumed stream would resolve
+        // a different source than the one PlaybackInfo advertised.
+        Assert.Equal(
+            MediaSourceIdentity.ToMediaSourceId(SampleKey),
+            MediaSourceIdentity.ToMediaSourceId(SampleKey));
+    }
+
+    [Fact]
+    public void DifferentKeysProduceDifferentIds()
+    {
+        var other = new string('a', 64);
+
+        Assert.NotEqual(
+            MediaSourceIdentity.ToMediaSourceId(SampleKey),
+            MediaSourceIdentity.ToMediaSourceId(other));
+    }
+
+    [Fact]
+    public void RawCacheKeyIsNotAValidGuid()
+    {
+        // Documents WHY the mapping exists: this is the value that used to be handed to Jellyfin.
+        Assert.False(Guid.TryParse(SampleKey, out _));
+    }
+
+    [Fact]
+    public void EmptyKeyIsRejected()
+    {
+        Assert.Throws<ArgumentException>(() => MediaSourceIdentity.ToMediaSourceId(string.Empty));
     }
 }

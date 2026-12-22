@@ -4,8 +4,10 @@ using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Jellyfin.Plugin.P2PShare.Cache;
 using Jellyfin.Plugin.P2PShare.Configuration;
 using Jellyfin.Plugin.P2PShare.Manifest;
+using MediaBrowser.Controller;
 using MediaBrowser.Controller.Channels;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
@@ -51,6 +53,8 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
 
     private readonly ManifestCache _manifestCache;
     private readonly ILibraryManager _libraryManager;
+    private readonly IServerApplicationHost _applicationHost;
+    private readonly StreamTokenService _streamTokens;
     private readonly ILogger<PeerChannel> _logger;
 
     /// <summary>
@@ -58,14 +62,20 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
     /// </summary>
     /// <param name="manifestCache">Manifest cache.</param>
     /// <param name="libraryManager">Library manager, for the duplicate badge.</param>
+    /// <param name="applicationHost">Application host, for this server's own base URL.</param>
+    /// <param name="streamTokens">Issues the token a transcoder needs to read the stream.</param>
     /// <param name="logger">Logger.</param>
     public PeerChannel(
         ManifestCache manifestCache,
         ILibraryManager libraryManager,
+        IServerApplicationHost applicationHost,
+        StreamTokenService streamTokens,
         ILogger<PeerChannel> logger)
     {
         _manifestCache = manifestCache;
         _libraryManager = libraryManager;
+        _applicationHost = applicationHost;
+        _streamTokens = streamTokens;
         _logger = logger;
     }
 
@@ -385,7 +395,12 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
 
         var source = new MediaSourceInfo
         {
-            Id = stored.CacheKey,
+            // MUST be a Guid. Clients echo this back as MediaSourceId, and Jellyfin parses it with
+            // Guid.Parse for trickplay (DynamicHlsHelper.cs:337) and when resolving the source
+            // (StreamingHelpers.cs:135). Using the raw 64-char cache key here throws
+            // "Guid should contain 32 digits with 4 dashes" and playback dies with a fatal
+            // player error — observed in testing on the HLS/transcode path.
+            Id = Cache.MediaSourceIdentity.ToMediaSourceId(stored.CacheKey).ToString("N", CultureInfo.InvariantCulture),
             Name = item.Name,
             Container = item.Container,
 
@@ -396,9 +411,24 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
             // Must be false — see the remarks above.
             IsRemote = false,
 
-            // Path must not contain ".m3u": MediaSourceManager.SupportsDirectStream forces
-            // support off on that substring.
-            Path = string.Create(CultureInfo.InvariantCulture, $"/P2PShare/Stream/{stored.CacheKey}"),
+            // Path MUST be an absolute URL, not a server-relative one.
+            //
+            // Two different consumers read this value:
+            //   * Direct play wraps it in `new Uri(state.MediaPath)`
+            //     (FileStreamResponseHelpers.cs:35), which throws on a relative value.
+            //   * A transcode passes it to ffmpeg as `-i <value>` with no rewriting
+            //     (EncodingHelper.cs:1282 -> MediaEncoder.GetInputPathArgument). Given
+            //     "/P2PShare/Stream/...", ffmpeg tries to open a local file of that name and
+            //     exits with code 254, surfacing as "Playback failed due to a fatal player error".
+            //     Observed exactly that in testing on the HLS path.
+            //
+            // GetApiUrlForLocalAccess is the same helper Jellyfin uses for its own HTTP media
+            // sources (MediaSourceManager.cs:985).
+            // The token is appended because a transcode has ffmpeg fetch this URL with no session
+            // of its own; without it ffmpeg gets 401 and playback dies. See StreamTokenService.
+            Path = string.Create(
+                CultureInfo.InvariantCulture,
+                $"{_applicationHost.GetApiUrlForLocalAccess()}/P2PShare/Stream/{stored.CacheKey}?streamToken={Uri.EscapeDataString(_streamTokens.Issue(stored.CacheKey))}"),
 
             RunTimeTicks = item.RunTimeTicks,
 

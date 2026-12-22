@@ -49,6 +49,7 @@ public class ServiceRegistrator : IPluginServiceRegistrator
         // Cache hardening (HANDOFF §10 phase 5). Both take the store's per-key gate, so they must
         // be the same instances the store's readers are using — hence singletons, like the store.
         serviceCollection.AddSingleton<CacheVerifier>();
+        serviceCollection.AddSingleton<StreamTokenService>();
         serviceCollection.AddSingleton<CacheEvictor>();
 
         // Import layer.

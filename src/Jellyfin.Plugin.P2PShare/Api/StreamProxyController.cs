@@ -38,6 +38,7 @@ public class StreamProxyController : ControllerBase
     private readonly StreamCoordinator _coordinator;
     private readonly ManifestCache _manifestCache;
     private readonly CacheStore _cacheStore;
+    private readonly StreamTokenService _streamTokens;
     private readonly PluginConfiguration _configuration;
     private readonly ILogger<StreamProxyController> _logger;
 
@@ -47,16 +48,19 @@ public class StreamProxyController : ControllerBase
     /// <param name="coordinator">Range coordinator.</param>
     /// <param name="manifestCache">Manifest cache, to resolve cache keys to items and owners.</param>
     /// <param name="cacheStore">Cache store.</param>
+    /// <param name="streamTokens">Validates the token a transcoder presents.</param>
     /// <param name="logger">Logger.</param>
     public StreamProxyController(
         StreamCoordinator coordinator,
         ManifestCache manifestCache,
         CacheStore cacheStore,
+        StreamTokenService streamTokens,
         ILogger<StreamProxyController> logger)
     {
         _coordinator = coordinator;
         _manifestCache = manifestCache;
         _cacheStore = cacheStore;
+        _streamTokens = streamTokens;
         _logger = logger;
         _configuration = Plugin.Instance?.Configuration ?? new PluginConfiguration();
     }
@@ -67,6 +71,17 @@ public class StreamProxyController : ControllerBase
     /// <param name="cacheKey">The content-identity key.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>A streamed response with correct range semantics.</returns>
+    // [AllowAnonymous] deliberately overrides the class-level [Authorize].
+    //
+    // A transcode makes ffmpeg fetch this URL as its own process, with no session and therefore
+    // no way to satisfy [Authorize]; it receives a 401 and playback fails with "fatal player
+    // error". Because [Authorize] short-circuits before the action body runs, the authenticated
+    // check cannot live inside the action while the attribute is still active.
+    //
+    // This is NOT an open endpoint. The action itself requires either an authenticated user or a
+    // valid stream token, which is HMAC-signed, expiring, and bound to one cache key, so it can
+    // read exactly one already-shared file and nothing else.
+    [AllowAnonymous]
     [HttpGet("Stream/{cacheKey}")]
     [HttpHead("Stream/{cacheKey}")]
     [ProducesResponseType(StatusCodes.Status200OK)]
@@ -74,11 +89,28 @@ public class StreamProxyController : ControllerBase
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     [ProducesResponseType(StatusCodes.Status416RangeNotSatisfiable)]
     [ProducesResponseType(StatusCodes.Status502BadGateway)]
-    public async Task<IActionResult> GetStream(string cacheKey, CancellationToken cancellationToken)
+    public async Task<IActionResult> GetStream(
+        string cacheKey,
+        [FromQuery] string? streamToken,
+        CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(cacheKey))
         {
             return BadRequest("Missing cache key.");
+        }
+
+        // A transcoder (ffmpeg) fetches this URL itself, with no session, so it cannot satisfy
+        // [Authorize]. It carries a single-item token instead (see StreamTokenService). A normal
+        // authenticated user still works through the attribute.
+        var authenticated = User?.Identity?.IsAuthenticated == true;
+
+        if (!authenticated)
+        {
+            if (!_streamTokens.Validate(cacheKey, streamToken, out var reason))
+            {
+                _logger.LogWarning("Refusing stream request for {Key}: {Reason}", cacheKey, reason);
+                return StatusCode(StatusCodes.Status401Unauthorized, reason);
+            }
         }
 
         var stored = _manifestCache.GetItem(cacheKey);
