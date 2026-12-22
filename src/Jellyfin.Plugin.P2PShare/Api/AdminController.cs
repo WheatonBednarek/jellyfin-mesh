@@ -68,6 +68,18 @@ public class AdminController : ControllerBase
     }
 
     /// <summary>
+    /// Gets upstream fetch counters, for diagnosing request efficiency.
+    /// </summary>
+    /// <returns>Fetch call count and total bytes pulled from peers.</returns>
+    [HttpGet("Diagnostics/Fetches")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public ActionResult<object> GetFetchStats()
+    {
+        var (calls, bytes) = StreamCoordinator.FetchStats;
+        return Ok(new { FetchCalls = calls, BytesFetched = bytes });
+    }
+
+    /// <summary>
     /// Gets a compact status summary for the configuration page.
     /// </summary>
     /// <returns>Cache usage and peer counts.</returns>

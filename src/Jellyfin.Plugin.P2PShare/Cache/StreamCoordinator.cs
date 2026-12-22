@@ -33,10 +33,39 @@ namespace Jellyfin.Plugin.P2PShare.Cache;
 /// </remarks>
 public sealed class StreamCoordinator
 {
+    private static long _fetchCalls;
+    private static long _fetchBytes;
+
+    /// <summary>
+    /// Diagnostic counters, exposed so a runtime test can assert request efficiency.
+    /// </summary>
+    public static (long Calls, long Bytes) FetchStats => (Interlocked.Read(ref _fetchCalls), Interlocked.Read(ref _fetchBytes));
+
     /// <summary>
     /// Bytes fetched beyond the requested interval to reduce round trips during linear playback.
     /// </summary>
-    private const long ReadAheadBytes = 8L * 1024 * 1024;
+    /// <remarks>
+    /// ffmpeg probes with a very large budget (-probesize 1G by default in Jellyfin's command
+    /// line) and reads sequentially while doing so. A small read-ahead turns that into many
+    /// round trips, each of which has to acquire the entry gate and issue an HTTP request, so the
+    /// window is deliberately large: it is bounded by the file size anyway, and anything fetched
+    /// is wanted by a linear reader moments later.
+    /// </remarks>
+    private const long ReadAheadBytes = 64L * 1024 * 1024;
+
+    /// <summary>
+    /// Bytes an open-ended request blocks on before returning the first byte.
+    /// </summary>
+    /// <remarks>
+    /// Small enough that playback starts promptly, large enough that a sequential reader is not
+    /// immediately starved. Continuation is handled by the background prefetch.
+    /// </remarks>
+    private const long InitialChunkBytes = 4L * 1024 * 1024;
+
+    /// <summary>
+    /// Size of the copy buffer used when relaying peer bytes into the cache.
+    /// </summary>
+    private const int CopyBufferBytes = 1024 * 1024;
 
     private readonly CacheStore _cacheStore;
     private readonly CacheVerifier _verifier;
@@ -107,23 +136,29 @@ public sealed class StreamCoordinator
         // until it is, which is what makes a seek into undownloaded territory work.
         if (effectiveLength != 0)
         {
+            // BLOCK only on what the caller actually asked for.
+            //
+            // Read-ahead must not be part of this: blocking until a whole read-ahead window
+            // arrives delays the first byte, and a player that receives nothing spins. An open
+            // ended request ("bytes=N-") is the one case with no explicit end, so it blocks on
+            // a modest amount and lets the background prefetch continue from there.
             var requiredEnd = effectiveLength > 0
                 ? offset + effectiveLength
-                : offset + ReadAheadBytes;
+                : offset + InitialChunkBytes;
 
             if (total > 0)
             {
                 requiredEnd = Math.Min(requiredEnd, total);
-            }
-            else if (effectiveLength > 0)
-            {
-                requiredEnd = offset + effectiveLength;
             }
 
             await handle.EnsureExtentAsync(
                 requiredEnd,
                 (from, want, ct) => FetchIntoCacheAsync(configuration, peer, item, handle, from, (int)Math.Min(want, int.MaxValue), ct),
                 cancellationToken).ConfigureAwait(false);
+
+            // Then extend further in the BACKGROUND, so linear playback stays ahead without
+            // making the current request wait for bytes it does not need yet.
+            QueueReadAhead(configuration, peer, item, handle, requiredEnd, total);
 
             // Record progress so the entry exists in the database. Without this the cache file
             // grows on disk with no row describing it: completeness is never detected, promotion
@@ -236,6 +271,63 @@ public sealed class StreamCoordinator
     }
 
     /// <summary>
+    /// Extends the cache beyond what the current request needs, without blocking it.
+    /// </summary>
+    /// <param name="configuration">Plugin configuration.</param>
+    /// <param name="peer">The owning peer.</param>
+    /// <param name="item">The manifest item.</param>
+    /// <param name="handle">The cache entry handle.</param>
+    /// <param name="from">Offset the foreground request already reached.</param>
+    /// <param name="total">Total size, or -1 when unknown.</param>
+    /// <remarks>
+    /// Deliberately fire-and-forget and failure-tolerant. A background fill that fails is not an
+    /// error the user should see: the next foreground read simply re-requests those bytes. This
+    /// exists purely so linear playback keeps the cache ahead of the reader, which is what stops
+    /// a player from stalling mid-stream.
+    /// </remarks>
+    private void QueueReadAhead(
+        PluginConfiguration configuration,
+        PeerConfig peer,
+        ManifestItem item,
+        CacheEntryHandle handle,
+        long from,
+        long total)
+    {
+        if (total > 0 && from >= total)
+        {
+            return;
+        }
+
+        var target = total > 0
+            ? Math.Min(from + ReadAheadBytes, total)
+            : from + ReadAheadBytes;
+
+        _ = Task.Run(
+            async () =>
+            {
+                try
+                {
+                    await handle.EnsureExtentAsync(
+                        target,
+                        (f, want, ct) => FetchIntoCacheAsync(
+                            configuration,
+                            peer,
+                            item,
+                            handle,
+                            f,
+                            (int)Math.Min(want, int.MaxValue),
+                            ct),
+                        CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Background read-ahead stopped for {Key} at {Offset}", handle.CacheKey, from);
+                }
+            },
+            CancellationToken.None);
+    }
+
+    /// <summary>
     /// Fetches a byte range from the peer and appends it at the cache's high-water mark.
     /// </summary>
     private async Task<long> FetchIntoCacheAsync(
@@ -315,7 +407,8 @@ public sealed class StreamCoordinator
             .ReadAsStreamAsync(cancellationToken)
             .ConfigureAwait(false);
 
-        var buffer = new byte[256 * 1024];
+        Interlocked.Increment(ref _fetchCalls);
+        var buffer = new byte[CopyBufferBytes];
         long written = 0;
 
         while (written < want)
@@ -334,6 +427,7 @@ public sealed class StreamCoordinator
             written += read;
         }
 
+        Interlocked.Add(ref _fetchBytes, written);
         return written;
     }
 }

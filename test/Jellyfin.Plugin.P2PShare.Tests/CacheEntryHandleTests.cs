@@ -192,28 +192,20 @@ public class CacheEntryHandleTests : IDisposable
         {
             Interlocked.Increment(ref fetchCount);
 
-            // Deliberately re-read the high-water mark, as the real implementation does, so a
-            // concurrent appender is observed rather than overwritten.
-            var actualFrom = handle.BytesPresent;
-            if (actualFrom >= total)
+            // Serve exactly the offset requested. The fill loop is the single writer and tracks
+            // its own position, so a double that instead derives position from the on-disk length
+            // can write out of order and corrupt the contiguous-extent invariant under test.
+            if (from >= total)
             {
                 return 0;
             }
 
-            var count = (int)Math.Min(Math.Min(want, total - actualFrom), 32 * 1024);
+            var count = (int)Math.Min(Math.Min(want, total - from), 32 * 1024);
 
             await writeLock.WaitAsync(ct);
             try
             {
-                // Re-check under the lock: another writer may have advanced it.
-                var underLock = handle.BytesPresent;
-                if (underLock >= total)
-                {
-                    return 0;
-                }
-
-                count = (int)Math.Min(count, total - underLock);
-                await handle.WriteAtHighWaterMarkAsync(Slice(content, underLock, count), count, ct);
+                await handle.WriteAtHighWaterMarkAsync(Slice(content, from, count), count, ct);
                 return count;
             }
             finally
@@ -250,8 +242,7 @@ public class CacheEntryHandleTests : IDisposable
         var writeLock = new SemaphoreSlim(1, 1);
         Func<long, long, CancellationToken, Task<long>> fetch = async (from, want, ct) =>
         {
-            var actualFrom = handle.BytesPresent;
-            if (actualFrom >= total)
+            if (from >= total)
             {
                 return 0;
             }
@@ -259,14 +250,8 @@ public class CacheEntryHandleTests : IDisposable
             await writeLock.WaitAsync(ct);
             try
             {
-                var underLock = handle.BytesPresent;
-                if (underLock >= total)
-                {
-                    return 0;
-                }
-
-                var count = (int)Math.Min(Math.Min(want, total - underLock), 64 * 1024);
-                await handle.WriteAtHighWaterMarkAsync(Slice(content, underLock, count), count, ct);
+                var count = (int)Math.Min(Math.Min(want, total - from), 64 * 1024);
+                await handle.WriteAtHighWaterMarkAsync(Slice(content, from, count), count, ct);
                 return count;
             }
             finally
@@ -382,8 +367,7 @@ public class CacheEntryHandleTests : IDisposable
         // After a failure the handle must still be usable — the failed fill is cleared.
         Func<long, long, CancellationToken, Task<long>> working = async (from, want, ct) =>
         {
-            var actualFrom = handle.BytesPresent;
-            if (actualFrom >= content.Length)
+            if (from >= content.Length)
             {
                 return 0;
             }
@@ -391,14 +375,8 @@ public class CacheEntryHandleTests : IDisposable
             await gate.WaitAsync(ct);
             try
             {
-                var underLock = handle.BytesPresent;
-                if (underLock >= content.Length)
-                {
-                    return 0;
-                }
-
-                var count = (int)Math.Min(want, content.Length - underLock);
-                await handle.WriteAtHighWaterMarkAsync(Slice(content, underLock, count), count, ct);
+                var count = (int)Math.Min(want, content.Length - from);
+                await handle.WriteAtHighWaterMarkAsync(Slice(content, from, count), count, ct);
                 return count;
             }
             finally

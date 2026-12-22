@@ -42,7 +42,11 @@ build_rc=$?
 if [ "${1:-}" = "test" ] || [ "${1:-}" = "all" ]; then
   echo
   echo "== test =="
-  dotnet test "$TESTS" -c Release --nologo
+  if [ -n "${TEST_FILTER:-}" ]; then
+    dotnet test "$TESTS" -c Release --nologo -- --filter-method "$TEST_FILTER"
+  else
+    dotnet test "$TESTS" -c Release --nologo
+  fi
   test_rc=$?
 else
   test_rc=0

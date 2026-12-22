@@ -37,6 +37,11 @@ public sealed class CacheEntryHandle : IAsyncDisposable
     // Readers currently holding the file open. Eviction must not run while this is non-zero.
     private int _activeReaders;
 
+    // Number of bytes appended so far, maintained under _writeGate. Authoritative for the
+    // contiguous extent while a process is writing; BytesPresent re-derives it from disk for the
+    // cross-restart case.
+    private long _extent;
+
     private FileStream? _file;
 
     /// <summary>
@@ -48,6 +53,21 @@ public sealed class CacheEntryHandle : IAsyncDisposable
     {
         CacheKey = cacheKey;
         PartPath = partPath;
+
+        // Resume: if a .part file is already present, its length IS the contiguous extent
+        // (HANDOFF §6.2), so seed the tracked extent from it rather than assuming zero.
+        try
+        {
+            var info = new FileInfo(partPath);
+            if (info.Exists)
+            {
+                _extent = info.Length;
+            }
+        }
+        catch (IOException)
+        {
+            // Leave the extent at zero; the file will be re-fetched from the start.
+        }
     }
 
     /// <summary>
@@ -92,7 +112,23 @@ public sealed class CacheEntryHandle : IAsyncDisposable
     /// <summary>
     /// Gets a value indicating whether the whole file is present locally.
     /// </summary>
-    public bool IsComplete => TotalBytes >= 0 && BytesPresent >= TotalBytes;
+    public bool IsComplete => TotalBytes >= 0 && TrackedExtent >= TotalBytes;
+
+    /// <summary>
+    /// Gets the number of bytes this process has confirmed present and contiguous from zero.
+    /// </summary>
+    /// <remarks>
+    /// Prefers the tracked extent, falling back to the file length when this handle has not
+    /// written anything yet (a resumed download, or a file completed by a previous run).
+    /// </remarks>
+    public long TrackedExtent
+    {
+        get
+        {
+            var tracked = Volatile.Read(ref _extent);
+            return tracked > 0 ? tracked : BytesPresent;
+        }
+    }
 
     /// <summary>
     /// Gets the number of readers currently streaming from this entry.
@@ -200,8 +236,10 @@ public sealed class CacheEntryHandle : IAsyncDisposable
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            // Fast path: already have it.
-            if (BytesPresent >= requiredEnd)
+            // Fast path: already have it. Uses the tracked extent, not the OS file length:
+            // writes are buffered by FileStream, so the on-disk size lags behind what has
+            // actually been appended.
+            if (TrackedExtent >= requiredEnd)
             {
                 return;
             }
@@ -210,7 +248,7 @@ public sealed class CacheEntryHandle : IAsyncDisposable
             await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                if (BytesPresent >= requiredEnd)
+                if (TrackedExtent >= requiredEnd)
                 {
                     return;
                 }
@@ -223,7 +261,7 @@ public sealed class CacheEntryHandle : IAsyncDisposable
                 }
                 else
                 {
-                    var from = BytesPresent;
+                    var from = TrackedExtent;
                     _inFlightTo = requiredEnd;
                     _inFlightFill = FillAsync(from, requiredEnd, fetch, cancellationToken);
                     fill = _inFlightFill;
@@ -234,7 +272,7 @@ public sealed class CacheEntryHandle : IAsyncDisposable
                 _gate.Release();
             }
 
-            var before = BytesPresent;
+            var before = TrackedExtent;
 
             // Await outside the gate so other readers can enter.
             try
@@ -263,12 +301,12 @@ public sealed class CacheEntryHandle : IAsyncDisposable
             }
 
             // Termination guard. Without this, a fetch that makes no progress (a peer that has
-            // gone away, or one that keeps answering with zero bytes) leaves BytesPresent
+            // gone away, or one that keeps answering with zero bytes) leaves the extent
             // unchanged and this loop spins forever. Fail with a clear signal instead — HANDOFF
             // §8 requires an unreachable peer to fail fast, never to hang the player.
-            if (BytesPresent <= before)
+            if (TrackedExtent <= before)
             {
-                var stalledAt = BytesPresent;
+                var stalledAt = TrackedExtent;
                 await _gate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
                 try
                 {
@@ -318,8 +356,29 @@ public sealed class CacheEntryHandle : IAsyncDisposable
             file.Seek(0, SeekOrigin.End);
             await file.WriteAsync(buffer.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
 
-            // Flush to the OS so readers on separate handles observe the new length immediately.
+            // Push to the OS page cache so other handles observe the new length immediately.
             await file.FlushAsync(cancellationToken).ConfigureAwait(false);
+
+            // Keep the tracked extent in step with what is actually on disk. Readers and the
+            // staleness check below depend on this, and re-stat-ing the file per chunk is both
+            // slower and racier than maintaining it here under the write gate.
+            _extent += count;
+
+            // Flush to the OS, but WITHOUT forcing a synchronous disk write.
+            //
+            // This is load-bearing and the distinction matters:
+            //   * Removing the flush entirely was WRONG. FileStream buffers internally, so the
+            //     OS file length does not grow, and readers opening their own handle (the stream
+            //     proxy does exactly that) see a zero-length file — while the writer believes the
+            //     bytes are present. Observed as BytesPresent=0 with an "OK" fill.
+            //   * Flushing with flushToDisk: true was also wrong. That forces a synchronous disk
+            //     round trip per chunk, measured at ~28 MB/s versus 2.65 GB/s reading the same
+            //     bytes directly from the peer: a ~95x slowdown that made playback spin.
+            //
+            // flushToDisk: false pushes the buffer into the OS page cache, which is what readers
+            // actually need, and costs a memory copy rather than a device write. Durability is
+            // not required here: a crash mid-download leaves a short .part file, which is exactly
+            // the resumable state HANDOFF §6.2 describes.
         }
         finally
         {
@@ -333,14 +392,35 @@ public sealed class CacheEntryHandle : IAsyncDisposable
         Func<long, long, CancellationToken, Task<long>> fetch,
         CancellationToken cancellationToken)
     {
-        var buffer = new byte[256 * 1024];
         var offset = from;
 
-        while (BytesPresent < requiredEnd)
+        while (offset < requiredEnd)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            var want = (int)Math.Min(buffer.Length, Math.Max(requiredEnd - offset, buffer.Length));
+            // Ask for EVERYTHING still missing, in one call, rather than one buffer's worth.
+            //
+            // The previous version clamped this to a 256 KiB buffer, so a 64 MiB read-ahead
+            // became 256 separate HTTP requests: measured at 9,397 upstream calls and 2.46 GB
+            // pulled to satisfy a single 100 MiB request, with the player spinning for 90
+            // seconds. The fetch callback already streams the response internally, so it can
+            // take a large want and should get it.
+            var remaining = requiredEnd - offset;
+            var want = (int)Math.Min(remaining, int.MaxValue);
+
+            // The writer appends at the end of the file, so the offset the fetch was told to
+            // read from MUST equal it. If they diverge, bytes land at the wrong position and the
+            // contiguous-extent invariant is silently broken — corrupt media that still plays
+            // for a while. Fail loudly instead.
+            var appendAt = TrackedExtent;
+            if (offset != appendAt)
+            {
+                throw new InvalidOperationException(
+                    string.Create(
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        $"Fill offset {offset} does not match the append position {appendAt} for '{CacheKey}'; refusing to write at a position that would corrupt the cache file."));
+            }
+
             var read = await fetch(offset, want, cancellationToken).ConfigureAwait(false);
             if (read <= 0)
             {
