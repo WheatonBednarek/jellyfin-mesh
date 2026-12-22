@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using Jellyfin.Plugin.P2PShare.Cache;
 using Jellyfin.Plugin.P2PShare.Configuration;
 using Jellyfin.Plugin.P2PShare.Manifest;
+using Jellyfin.Data.Enums;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Channels;
 using MediaBrowser.Controller.Entities;
@@ -263,14 +264,15 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
     private ChannelItemInfo ToChannelItem(StoredManifestItem entry, BaseItem? localMatch, bool showBadge)
     {
         var item = entry.Item;
-        var overview = item.Kind switch
-        {
-            "Episode" when !string.IsNullOrEmpty(item.SeriesName) =>
-                string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"{item.SeriesName} — S{item.ParentIndexNumber:D2}E{item.IndexNumber:D2}. Shared by a peer."),
-            _ => "Shared by a peer. Plays by downloading from the peer while streaming."
-        };
+
+        // Computed before the id, because the id must change when the artwork URL does.
+        var primaryImageUrl = BuildImageUrl(entry, "Primary");
+
+        // Prefer the owner's own plot summary. Falling back to a generic sentence keeps every
+        // row informative, but a real overview is what makes the item look like a library item.
+        var overview = string.IsNullOrWhiteSpace(item.Overview)
+            ? "Shared by a peer. Plays by downloading from the peer while streaming."
+            : item.Overview;
 
         if (showBadge && localMatch is not null)
         {
@@ -280,9 +282,19 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
         return new ChannelItemInfo
         {
             // This id is echoed back to us as FolderId on drill-down, and is also what the
-            // client uses to fetch media info. It must round-trip through the URL, so it is
-            // the cache key (a hex signature), not the peer's raw item id.
-            Id = entry.CacheKey,
+            // client uses to fetch media info, so it must round-trip through the URL.
+            //
+            // It ALSO has to change whenever the item's metadata changes, which is not obvious.
+            // ChannelManager only assigns Genres/Overview/ProviderIds/Ratings inside
+            // `if (isNew)` (ChannelManager.cs:1028-1043), and `isNew` is true only when the item
+            // is absent from the library database. The item's Guid is derived by hashing THIS
+            // string with the channel name (ChannelManager.cs:951), so returning a new id is the
+            // only way to force an existing channel item to pick up fresh metadata.
+            //
+            // The suffix is a digest of the metadata, not of the bytes: artwork or plot changes
+            // must produce a new id, while a plain re-sync of unchanged data must not, or every
+            // sync would orphan the previous item and reset its watch state.
+            Id = BuildMetadataAwareId(entry.CacheKey, item, primaryImageUrl),
             Name = item.Name,
             Type = ChannelItemType.Media,
             MediaType = string.Equals(item.Kind, "Audio", StringComparison.Ordinal)
@@ -294,26 +306,151 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
                 "Movie" => ChannelMediaContentType.Movie,
                 _ => ChannelMediaContentType.Clip
             },
-            RunTimeTicks = item.RunTimeTicks,
+
+            // Metadata is relayed from the owner rather than re-scraped locally, so the peer's
+            // item keeps the identity it was matched with (HANDOFF §6.4 relies on those ids too).
+            Overview = overview,
             ProductionYear = item.ProductionYear,
+            PremiereDate = item.PremiereDate,
+            OfficialRating = item.OfficialRating,
+            CommunityRating = item.CommunityRating,
+            RunTimeTicks = item.RunTimeTicks,
+            Genres = item.Genres.Count > 0 ? new List<string>(item.Genres) : null,
+            Studios = item.Studios.Count > 0 ? new List<string>(item.Studios) : null,
+            People = BuildPeople(item),
             IndexNumber = item.IndexNumber,
             ParentIndexNumber = item.ParentIndexNumber,
             SeriesName = item.SeriesName,
-            Overview = overview,
             ProviderIds = item.ProviderIds.Count > 0
                 ? new Dictionary<string, string>(item.ProviderIds, StringComparer.OrdinalIgnoreCase)
                 : null,
-            ImageUrl = BuildImageUrl(entry)
+
+            // Channel artwork is consumed as a URL: ChannelManager calls
+            // SetImagePath(ImageType.Primary, info.ImageUrl) (ChannelManager.cs:1133-1135), so
+            // this must be an ABSOLUTE, fetchable address. A relative one is treated as a local
+            // file path and no image is stored at all.
+            ImageUrl = primaryImageUrl
         };
     }
 
     /// <summary>
-    /// Builds a URL that reuses Jellyfin's own image endpoint on the peer, rather than adding
-    /// a new one (HANDOFF §5: do not build <c>/P2PShare/Image/...</c>).
+    /// Converts manifest credits into the people the channel DTO expects.
     /// </summary>
-    private string? BuildImageUrl(StoredManifestItem entry)
+    /// <param name="item">The manifest item.</param>
+    /// <returns>Credits ordered by billing, or null when there are none.</returns>
+    /// <remarks>
+    /// PersonInfo.Type is a Jellyfin.Data.Enums.PersonKind, not MediaBrowser.Model.Entities
+    /// .PersonType, and PersonKind carries an Unknown member for credits this plugin does not
+    /// recognise — so no fallback guess is needed.
+    /// </remarks>
+    private static List<PersonInfo>? BuildPeople(ManifestItem item)
     {
-        if (string.IsNullOrEmpty(entry.Item.PrimaryImageTag))
+        if (item.People.Count == 0)
+        {
+            return null;
+        }
+
+        var people = new List<PersonInfo>(item.People.Count);
+
+        foreach (var person in item.People)
+        {
+            if (string.IsNullOrWhiteSpace(person.Name))
+            {
+                continue;
+            }
+
+            var kind = Enum.TryParse<PersonKind>(person.Type, ignoreCase: true, out var parsed)
+                ? parsed
+                : PersonKind.Unknown;
+
+            people.Add(new PersonInfo
+            {
+                Name = person.Name,
+                Type = kind,
+                Role = person.Role,
+                SortOrder = person.SortOrder
+            });
+        }
+
+        return people.Count > 0 ? people : null;
+    }
+
+    /// <summary>
+    /// Removes the metadata digest suffix from a channel item id.
+    /// </summary>
+    /// <param name="id">The id previously returned to Jellyfin.</param>
+    /// <returns>The bare cache key.</returns>
+    /// <remarks>
+    /// Cache keys are 64 hex characters and the suffix is "-" plus 16 hex characters, so the
+    /// boundary is unambiguous. An id without a suffix is returned unchanged.
+    /// </remarks>
+    private static string StripMetadataSuffix(string id)
+    {
+        if (string.IsNullOrEmpty(id))
+        {
+            return string.Empty;
+        }
+
+        var dash = id.LastIndexOf('-');
+        if (dash <= 0 || id.Length - dash - 1 != 16)
+        {
+            return id;
+        }
+
+        return id[..dash];
+    }
+
+    /// <summary>
+    /// Builds the channel item id, incorporating a digest of the item's metadata.
+    /// </summary>
+    /// <param name="cacheKey">The content-identity key.</param>
+    /// <param name="item">The manifest item.</param>
+    /// <returns>An id that round-trips through a URL and changes with the metadata.</returns>
+    /// <remarks>
+    /// The cache key alone is stable, which is what drill-down and playback need. But a stable id
+    /// also means Jellyfin keeps the first version of an item forever, because it only writes
+    /// metadata when the item is new. Appending a short metadata digest gives both properties:
+    /// unchanged items keep their identity and watch state, changed ones are rebuilt.
+    /// </remarks>
+    private static string BuildMetadataAwareId(string cacheKey, ManifestItem item, string? imageUrl)
+    {
+        var material = new System.Text.StringBuilder();
+        material.Append(item.Name).Append('\u001f')
+            .Append(item.Overview).Append('\u001f')
+            .Append(item.ProductionYear).Append('\u001f')
+            .Append(item.PremiereDate).Append('\u001f')
+            .Append(item.OfficialRating).Append('\u001f')
+            .Append(item.CommunityRating).Append('\u001f')
+            .Append(item.RunTimeTicks).Append('\u001f')
+            .Append(string.Join(',', item.Genres)).Append('\u001f')
+            .Append(string.Join(',', item.Studios)).Append('\u001f')
+            .Append(item.SeriesName).Append('\u001f')
+            .Append(item.ParentIndexNumber).Append('\u001f')
+            .Append(item.IndexNumber).Append('\u001f')
+            .Append(string.Join(',', item.ImageTags.OrderBy(kv => kv.Key, StringComparer.Ordinal)
+                .Select(kv => kv.Key + "=" + kv.Value)))
+            .Append('\u001f')
+            .Append(string.Join(',', item.ProviderIds.OrderBy(kv => kv.Key, StringComparer.Ordinal)
+                .Select(kv => kv.Key + "=" + kv.Value)))
+            .Append('\u001f')
+
+            // The image URL is included because ChannelManager stores an image only for a NEW item
+            // (ChannelManager.cs:1133). If the URL format changes, the id must change with it or
+            // the item keeps rendering with no artwork.
+            .Append(imageUrl ?? string.Empty);
+
+        var digest = System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(material.ToString()));
+
+        // 16 hex chars is ample to distinguish revisions without making the URL unwieldy.
+        return string.Concat(cacheKey, "-", Convert.ToHexStringLower(digest)[..16]);
+    }
+
+    private string? BuildImageUrl(StoredManifestItem entry, string imageType)
+    {
+        // Only advertise artwork the owner actually reported, and use the owner's own tag so the
+        // URL changes when their artwork does.
+        if (!entry.Item.ImageTags.TryGetValue(imageType, out var tag) || string.IsNullOrEmpty(tag))
         {
             return null;
         }
@@ -326,10 +463,17 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
             return null;
         }
 
-        // The local proxy re-serves this so the browser never needs peer credentials.
+        // Routed through the local proxy so the browser never needs peer credentials, and so
+        // artwork is cached locally rather than re-fetched from the peer on every scroll.
+        //
+        // The URL MUST be absolute. ChannelManager passes ImageUrl to
+        // BaseItemExtensions.SetImagePath (BaseItemExtensions.cs:45), which stores the value as an
+        // image only when it StartsWith("http"); anything else is treated as a LOCAL FILE and
+        // silently produces no image at all. A server-relative path therefore fails with no error
+        // anywhere — the item simply renders without artwork.
         return string.Create(
             CultureInfo.InvariantCulture,
-            $"/P2PShare/Image/{entry.PeerServerId}/{Uri.EscapeDataString(entry.PeerItemId)}?tag={Uri.EscapeDataString(entry.Item.PrimaryImageTag)}");
+            $"{_applicationHost.GetApiUrlForLocalAccess()}/P2PShare/Image/{entry.PeerServerId}/{Uri.EscapeDataString(entry.PeerItemId)}?type={Uri.EscapeDataString(imageType)}&tag={Uri.EscapeDataString(tag)}&cacheKey={Uri.EscapeDataString(entry.CacheKey)}&streamToken={Uri.EscapeDataString(_streamTokens.Issue(entry.CacheKey))}");
     }
 
     /// <summary>
@@ -385,7 +529,10 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
     /// </remarks>
     public Task<IEnumerable<MediaSourceInfo>> GetChannelItemMediaInfo(string id, CancellationToken cancellationToken)
     {
-        var stored = _manifestCache.GetItem(id);
+        // The id we hand out carries a metadata digest suffix (see BuildMetadataAwareId), while
+        // the manifest is keyed by the bare cache key, so strip the suffix before looking up.
+        // Without this, playback silently resolves no media source at all.
+        var stored = _manifestCache.GetItem(id) ?? _manifestCache.GetItem(StripMetadataSuffix(id));
         if (stored is null)
         {
             return Task.FromResult<IEnumerable<MediaSourceInfo>>(Array.Empty<MediaSourceInfo>());

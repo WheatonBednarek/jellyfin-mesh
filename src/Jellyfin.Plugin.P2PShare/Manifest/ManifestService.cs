@@ -19,6 +19,16 @@ namespace Jellyfin.Plugin.P2PShare.Manifest;
 /// </remarks>
 public sealed class ManifestService
 {
+    /// <summary>
+    /// Options for reading a peer's manifest.
+    /// </summary>
+    /// <remarks>
+    /// Web defaults give case-insensitive property matching, which is load-bearing: Jellyfin's
+    /// serializer emits PascalCase and a case-sensitive read drops the entire metadata payload.
+    /// </remarks>
+    private static readonly System.Text.Json.JsonSerializerOptions JsonOptions =
+        new(System.Text.Json.JsonSerializerDefaults.Web);
+
     private readonly PeerAuthenticator _authenticator;
     private readonly PeerClientFactory _clientFactory;
     private readonly ManifestCache _cache;
@@ -173,8 +183,15 @@ public sealed class ManifestService
             return false;
         }
 
+        // JsonOptions is REQUIRED here, not cosmetic.
+        //
+        // Without it, ReadFromJsonAsync uses JsonSerializerDefaults.General, whose property
+        // matching is case-SENSITIVE. A peer serializes with PascalCase ("Overview",
+        // "ImageTags"), so a case-sensitive read silently binds nothing and every field that is
+        // not an exact name match — the whole metadata payload — is dropped without an error.
+        // Web defaults are case-insensitive, which is what makes a peer's payload bind.
         var document = await response.Content
-            .ReadFromJsonAsync<ManifestDocument>(cancellationToken)
+            .ReadFromJsonAsync<ManifestDocument>(JsonOptions, cancellationToken)
             .ConfigureAwait(false);
 
         if (document is null)

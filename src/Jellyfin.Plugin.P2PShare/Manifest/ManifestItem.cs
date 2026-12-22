@@ -103,6 +103,85 @@ public class ManifestItem
     /// Gets or sets the peer-relative image tag, used to build a stable artwork URL.
     /// </summary>
     public string? PrimaryImageTag { get; set; }
+
+    /// <summary>
+    /// Gets or sets the plot summary.
+    /// </summary>
+    /// <remarks>
+    /// Metadata travels with the manifest rather than being re-fetched from a metadata provider
+    /// on the receiving side. The owning instance already has it, and it is the only side that
+    /// knows which provider matched, so re-scraping would duplicate work and could match a
+    /// different release.
+    /// </remarks>
+    public string? Overview { get; set; }
+
+    /// <summary>
+    /// Gets or sets the genres.
+    /// </summary>
+    public System.Collections.Generic.List<string> Genres { get; set; } = new();
+
+    /// <summary>
+    /// Gets or sets the community (audience) rating.
+    /// </summary>
+    public float? CommunityRating { get; set; }
+
+    /// <summary>
+    /// Gets or sets the official (certification) rating, e.g. <c>PG-13</c>.
+    /// </summary>
+    public string? OfficialRating { get; set; }
+
+    /// <summary>
+    /// Gets or sets the original premiere date.
+    /// </summary>
+    public DateTime? PremiereDate { get; set; }
+
+    /// <summary>
+    /// Gets or sets the studios.
+    /// </summary>
+    public System.Collections.Generic.List<string> Studios { get; set; } = new();
+
+    /// <summary>
+    /// Gets or sets the people credited on the item, for the detail page.
+    /// </summary>
+    public System.Collections.Generic.List<ManifestPerson> People { get; set; } = new();
+
+    /// <summary>
+    /// Gets or sets the artwork tags available on the peer, keyed by image type
+    /// (Primary, Backdrop, Thumb, Logo, Banner, Art, Disc).
+    /// </summary>
+    /// <remarks>
+    /// The tag is opaque and only meaningful to the owning server, so it is relayed unchanged
+    /// and used both to fetch the image and to cache-bust it. If the owner refreshes its
+    /// artwork the tag changes, and the receiving side picks up the new image automatically.
+    /// </remarks>
+    public System.Collections.Generic.Dictionary<string, string> ImageTags { get; set; } =
+        new(StringComparer.OrdinalIgnoreCase);
+}
+
+/// <summary>
+/// A credited person, carried so the detail page has cast and crew.
+/// </summary>
+public class ManifestPerson
+{
+    /// <summary>
+    /// Gets or sets the person's name.
+    /// </summary>
+    public string Name { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets the role, e.g. <c>Actor</c>, <c>Director</c>.
+    /// </summary>
+    public string Type { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets the character played, for actors.
+    /// </summary>
+    public string? Role { get; set; }
+
+    /// <summary>
+    /// Gets or sets the sort order, which determines billing position.
+    /// </summary>
+    public int? SortOrder { get; set; }
 }
 
 /// <summary>

@@ -10,6 +10,7 @@ namespace Jellyfin.Plugin.P2PShare.Storage;
 public sealed class StateStore : IDisposable
 {
     private readonly string _connectionString;
+    private readonly string _databasePath;
     private readonly object _initLock = new();
     private bool _initialized;
 
@@ -21,11 +22,19 @@ public sealed class StateStore : IDisposable
     {
         ArgumentNullException.ThrowIfNull(paths);
 
+        _databasePath = paths.DatabasePath;
+
         _connectionString = new SqliteConnectionStringBuilder
         {
             DataSource = paths.DatabasePath,
             Mode = SqliteOpenMode.ReadWriteCreate,
             Cache = SqliteCacheMode.Shared,
+
+            // Pooling is left ON for throughput, but it carries a sharp edge: a pooled connection
+            // holds the file open, so if state.db is deleted out from under a running server the
+            // pool keeps serving the now-unlinked inode forever. The plugin then appears to work
+            // while persisting nothing, and a restart does not recover it. EnsureDatabaseExists
+            // below closes that hole.
             Pooling = true
         }.ToString();
     }
@@ -36,6 +45,8 @@ public sealed class StateStore : IDisposable
     /// <returns>An open connection the caller must dispose.</returns>
     public SqliteConnection OpenConnection()
     {
+        EnsureDatabaseExists();
+
         var connection = new SqliteConnection(_connectionString);
         connection.Open();
 
@@ -48,6 +59,42 @@ public sealed class StateStore : IDisposable
 
         EnsureSchema(connection);
         return connection;
+    }
+
+    /// <summary>
+    /// Guarantees the database file exists before a connection is opened.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Needed because connection pooling holds an open handle to the file. If state.db is
+    /// deleted outside the plugin — an operator cleaning up, a restore, a container bind-mount
+    /// reset — the pool keeps serving the unlinked inode, so every write goes to a file with no
+    /// name and every read comes back with the old data. The plugin looks healthy while
+    /// persisting nothing, and restarting does not help, because the pool is what is stuck.
+    /// </para>
+    /// <para>
+    /// Observed exactly this during testing: a 6.9 GB cache and three manifest rows were
+    /// reported while <c>state.db</c> was absent from disk entirely.
+    /// </para>
+    /// <para>
+    /// Dropping the pools when the file has gone is what forces SQLite to create a fresh one.
+    /// This is cheap: after the first call the file exists and the check is a single stat.
+    /// </para>
+    /// </remarks>
+    private void EnsureDatabaseExists()
+    {
+        if (File.Exists(_databasePath))
+        {
+            return;
+        }
+
+        SqliteConnection.ClearAllPools();
+
+        var directory = Path.GetDirectoryName(_databasePath);
+        if (!string.IsNullOrEmpty(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
     }
 
     private void EnsureSchema(SqliteConnection connection)

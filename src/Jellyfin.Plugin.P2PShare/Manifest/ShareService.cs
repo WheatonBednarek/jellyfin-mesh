@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using Jellyfin.Plugin.P2PShare.Configuration;
 using Jellyfin.Plugin.P2PShare.Storage;
 using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Drawing;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Persistence;
 using Microsoft.Extensions.Logging;
@@ -29,6 +30,7 @@ public sealed class ShareService
 {
     private readonly ILibraryManager _libraryManager;
     private readonly IMediaSourceManager _mediaSourceManager;
+    private readonly IImageProcessor _imageProcessor;
     private readonly ILogger<ShareService> _logger;
     private readonly StateStore _stateStore;
 
@@ -37,16 +39,19 @@ public sealed class ShareService
     /// </summary>
     /// <param name="libraryManager">Library manager.</param>
     /// <param name="mediaSourceManager">Media source manager, for stream metadata.</param>
+    /// <param name="imageProcessor">Computes the artwork cache tags peers use.</param>
     /// <param name="logger">Logger.</param>
     /// <param name="stateStore">State database.</param>
     public ShareService(
         ILibraryManager libraryManager,
         IMediaSourceManager mediaSourceManager,
+        IImageProcessor imageProcessor,
         ILogger<ShareService> logger,
         StateStore stateStore)
     {
         _libraryManager = libraryManager;
         _mediaSourceManager = mediaSourceManager;
+        _imageProcessor = imageProcessor;
         _logger = logger;
         _stateStore = stateStore;
     }
@@ -157,11 +162,16 @@ public sealed class ShareService
             IdentitySignature = signature,
             ProviderIds = new Dictionary<string, string>(item.ProviderIds, StringComparer.OrdinalIgnoreCase),
 
-            // Jellyfin's ItemImageInfo carries no tag string, so the cache-busting token is the
-            // image's own modification stamp — which is exactly what changes when artwork changes.
-            PrimaryImageTag = item.ImageInfos is { Length: > 0 } images
-                ? images[0].DateModified.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture)
-                : null
+            // Full metadata travels in the manifest so the receiving side renders artwork, plot,
+            // ratings and cast without re-scraping. The owner is the only side that knows which
+            // provider matched, so re-fetching could silently pick a different release.
+            Overview = item.Overview,
+            CommunityRating = item.CommunityRating,
+            OfficialRating = item.OfficialRating,
+            PremiereDate = item.PremiereDate,
+            Genres = item.Genres is { Length: > 0 } genres ? new List<string>(genres) : new List<string>(),
+            Studios = item.Studios is { Length: > 0 } studios ? new List<string>(studios) : new List<string>(),
+            ImageTags = BuildImageTags(item)
         };
 
         if (item is MediaBrowser.Controller.Entities.TV.Episode episode)
@@ -170,6 +180,9 @@ public sealed class ShareService
             manifestItem.ParentIndexNumber = episode.ParentIndexNumber;
             manifestItem.IndexNumber = episode.IndexNumber;
         }
+
+        // Cast and crew, so the peer's detail page has credits like a normal library item.
+        manifestItem.People = BuildPeople(item);
 
         // HANDOFF §4.1: MediaStreams must be populated with real indices. A missing video or
         // audio stream reads as "unprobed" and triggers a probe against the peer.
@@ -195,6 +208,13 @@ public sealed class ShareService
             }
 
             manifestItem.Bitrate ??= 1;
+
+        // PrimaryImageTag is a convenience mirror of ImageTags["Primary"], kept because the image
+        // proxy and the channel both read it directly.
+        if (manifestItem.ImageTags.TryGetValue("Primary", out var primaryTag))
+        {
+            manifestItem.PrimaryImageTag = primaryTag;
+        }
         }
 
         // Optional eager hashing. Off by default: hashing a large library up front is an
@@ -264,6 +284,87 @@ public sealed class ShareService
         Video => "Movie",
         _ => "Video"
     };
+
+    /// <summary>
+    /// Builds the artwork tag map advertised to peers.
+    /// </summary>
+    /// <param name="item">The item.</param>
+    /// <returns>Image type to tag.</returns>
+    /// <remarks>
+    /// Uses Jellyfin's own <c>IImageProcessor.GetImageCacheTag</c>, which is the same call
+    /// <c>DtoService</c> makes when it populates <c>ImageTags</c> for the API
+    /// (Emby.Server.Implementations/Dto/DtoService.cs:865). Deriving the tag by hand would drift
+    /// from what the image endpoint expects, and a mismatched tag is served as a 404.
+    /// </remarks>
+    private Dictionary<string, string> BuildImageTags(BaseItem item)
+    {
+        var tags = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        if (item.ImageInfos is not { Length: > 0 } images)
+        {
+            return tags;
+        }
+
+        foreach (var image in images)
+        {
+            try
+            {
+                var tag = _imageProcessor.GetImageCacheTag(item, image);
+                if (!string.IsNullOrEmpty(tag))
+                {
+                    tags[image.Type.ToString()] = tag;
+                }
+            }
+            catch (Exception ex)
+            {
+                // A missing or unreadable image must not fail the whole manifest.
+                _logger.LogDebug(ex, "Could not compute an image tag for {Item}", item.Name);
+            }
+        }
+
+        return tags;
+    }
+
+    /// <summary>
+    /// Reads the credited people for an item.
+    /// </summary>
+    /// <param name="item">The item.</param>
+    /// <returns>The credits, already ordered for billing.</returns>
+    private List<ManifestPerson> BuildPeople(BaseItem item)
+    {
+        var people = new List<ManifestPerson>();
+
+        try
+        {
+            var credits = _libraryManager.GetPeople(item);
+            if (credits is null)
+            {
+                return people;
+            }
+
+            foreach (var person in credits)
+            {
+                if (string.IsNullOrWhiteSpace(person.Name))
+                {
+                    continue;
+                }
+
+                people.Add(new ManifestPerson
+                {
+                    Name = person.Name,
+                    Type = person.Type.ToString(),
+                    Role = person.Role,
+                    SortOrder = person.SortOrder
+                });
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Could not read people for {Item}", item.Name);
+        }
+
+        return people;
+    }
 
     private static string NormalizeContainer(string extension)
         => extension.TrimStart('.').ToLowerInvariant();
