@@ -1,0 +1,295 @@
+using System;
+using System.Globalization;
+using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
+using Jellyfin.Plugin.P2PShare.Manifest;
+using Microsoft.Extensions.Logging;
+
+namespace Jellyfin.Plugin.P2PShare.Cache;
+
+/// <summary>
+/// Verifies a finished download and publishes it under its final name.
+/// </summary>
+/// <remarks>
+/// <para>
+/// HANDOFF §6.2: <c>&lt;cache&gt;/&lt;sha256&gt;.part</c> → verify the hash → atomic <c>rename()</c>
+/// to the final name. Resumability falls out of the same design: the part file's length <em>is</em>
+/// the contiguous extent, so an interrupted download resumes instead of restarting.
+/// </para>
+/// <para>
+/// The rename is attempted but never required. A reader can hold the part file open
+/// (<see cref="CacheEntryHandle"/> opens it with <c>FileShare.Delete</c>), which is fine on Unix
+/// and refused on Windows. In that case the entry is still complete and correct — only its name
+/// is provisional — so this class settles for the part path and says so loudly rather than
+/// failing a finished download.
+/// </para>
+/// </remarks>
+public sealed class CacheVerifier
+{
+    private readonly CacheStore _cacheStore;
+    private readonly ILogger<CacheVerifier> _logger;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="CacheVerifier"/> class.
+    /// </summary>
+    /// <param name="cacheStore">Cache store.</param>
+    /// <param name="logger">Logger.</param>
+    public CacheVerifier(CacheStore cacheStore, ILogger<CacheVerifier> logger)
+    {
+        _cacheStore = cacheStore;
+        _logger = logger;
+    }
+
+    /// <summary>
+    /// Computes the true sha256 of a file's contents.
+    /// </summary>
+    /// <param name="path">Absolute path to read.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>Lowercase hex sha256.</returns>
+    /// <remarks>
+    /// Delegates to <see cref="ContentIdentity.ComputeSha256Async"/>: HANDOFF §8 resolved the
+    /// content-hash question as "cheap proxy in the manifest, real sha256 only when bytes are
+    /// actually downloaded", and this is that second half.
+    /// </remarks>
+    public Task<string> VerifyAsync(string path, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(path);
+
+        return ContentIdentity.ComputeSha256Async(path, ct);
+    }
+
+    /// <summary>
+    /// Verifies a fully downloaded entry, promotes it to its final name and marks it complete.
+    /// </summary>
+    /// <param name="record">The cache row for the entry.</param>
+    /// <param name="expectedSha256">
+    /// The hash the manifest advertised, when the owner computed one eagerly. Null means "the
+    /// manifest has no hash", which is not the same as "any hash will do".
+    /// </param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The record as it now stands on disk and in the database.</returns>
+    /// <remarks>
+    /// Never throws for the "rename refused" case, and never promotes an entry whose bytes do not
+    /// match a hash the peer published — that becomes <see cref="CacheEntryState.Corrupt"/> so the
+    /// next play re-downloads it instead of serving corrupt media forever.
+    /// </remarks>
+    public async Task<CacheEntryRecord> FinalizeAsync(
+        CacheEntryRecord record,
+        string? expectedSha256,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+
+        // HANDOFF §6.2: completion and eviction are mutually exclusive. Hold the key's gate from
+        // before the file is measured until after the row has been rewritten, so a concurrent
+        // eviction pass cannot delete the file this method is about to rename and bless.
+        using (await _cacheStore.AcquireKeyGateAsync(record.CacheKey).ConfigureAwait(false))
+        {
+            var partPath = ResolvePartPath(record);
+            if (!File.Exists(partPath))
+            {
+                _logger.LogWarning(
+                    "Cannot finalize {Key}: no file at {Path}",
+                    record.CacheKey,
+                    partPath);
+                record.State = CacheEntryState.Absent;
+                return record;
+            }
+
+            // Re-read the length rather than trusting the row: the entry may have finished after
+            // the caller fetched it, and the file length is the authoritative contiguous extent
+            // (HANDOFF §6.2).
+            var fileBytes = new FileInfo(partPath).Length;
+            if (record.TotalBytes <= 0 || fileBytes < record.TotalBytes)
+            {
+                _logger.LogDebug(
+                    "Cache entry {Key} is not complete yet: {Present} of {Total} bytes",
+                    record.CacheKey,
+                    fileBytes,
+                    record.TotalBytes);
+                return record;
+            }
+
+            var actualSha256 = await VerifyAsync(partPath, ct).ConfigureAwait(false);
+
+            if (!string.IsNullOrEmpty(expectedSha256)
+                && !string.Equals(expectedSha256, actualSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                // A known hash that does not match is corruption, not a naming problem: never
+                // promote, and record the mismatch so the entry is not mistaken for cacheable.
+                _logger.LogError(
+                    "Cache entry {Key} failed verification: expected {Expected}, computed {Actual}",
+                    record.CacheKey,
+                    expectedSha256,
+                    actualSha256);
+
+                _cacheStore.UpdateCompletion(
+                    record.CacheKey,
+                    CacheEntryState.Corrupt,
+                    fileBytes,
+                    record.TotalBytes,
+                    partPath,
+                    null);
+
+                record.State = CacheEntryState.Corrupt;
+                record.BytesPresent = fileBytes;
+                record.FinalPath = partPath;
+                record.Sha256 = null;
+                return record;
+            }
+
+            var finalPath = partPath;
+            var wantFinalPath = ResolveFinalPath(record, partPath);
+
+            try
+            {
+                // HANDOFF §6.2: atomic publish. Overwrite is safe because a previous promotion of
+                // the same content-hash key produced byte-identical content.
+                File.Move(partPath, wantFinalPath, overwrite: true);
+                finalPath = wantFinalPath;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Expected on Windows while a reader still holds the part file open, which is
+                // normal for a transcoding session. The entry is complete and hash-correct under
+                // its part name, so record the part path as the final path and carry on.
+                _logger.LogWarning(
+                    ex,
+                    "Could not rename cache entry {Key} to {Final}; leaving it at {Part}. "
+                    + "The entry is complete and verified, but keeps its .part name until the next attempt.",
+                    record.CacheKey,
+                    wantFinalPath,
+                    partPath);
+            }
+
+            _cacheStore.UpdateCompletion(
+                record.CacheKey,
+                CacheEntryState.Complete,
+                fileBytes,
+                record.TotalBytes,
+                finalPath,
+                actualSha256);
+
+            record.State = CacheEntryState.Complete;
+            record.BytesPresent = fileBytes;
+            record.FinalPath = finalPath;
+            record.Sha256 = actualSha256;
+            record.VerifiedAt = DateTime.UtcNow;
+
+            _logger.LogInformation(
+                "Cache entry {Key} verified ({Bytes} bytes, sha256 {Sha})",
+                record.CacheKey,
+                fileBytes,
+                actualSha256);
+
+            return record;
+        }
+    }
+
+    /// <summary>
+    /// Gets how many contiguous bytes of a download are already on disk, so it can resume.
+    /// </summary>
+    /// <param name="record">The cache row for the entry.</param>
+    /// <returns>The resume offset in bytes, or 0 when nothing usable is present.</returns>
+    /// <remarks>
+    /// HANDOFF §6.2: the part file's length <em>is</em> the contiguous extent, because writes are
+    /// strictly append-at-high-water-mark (<see cref="CacheEntryHandle"/>). That makes resuming a
+    /// single <c>length</c> call with no index and no persisted offset to drift out of sync.
+    /// A file longer than the advertised total is a torn or mismatched download, so it reports 0
+    /// to force a clean restart rather than appending to bytes of unknown provenance.
+    /// </remarks>
+    public long GetResumableOffset(CacheEntryRecord record)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+
+        var partPath = ResolvePartPath(record);
+
+        long length;
+        try
+        {
+            var info = new FileInfo(partPath);
+            if (!info.Exists)
+            {
+                return 0;
+            }
+
+            length = info.Length;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogDebug(ex, "Could not size the part file for {Key}; resuming from zero", record.CacheKey);
+            return 0;
+        }
+
+        if (length <= 0)
+        {
+            return 0;
+        }
+
+        if (record.TotalBytes > 0 && length > record.TotalBytes)
+        {
+            _logger.LogWarning(
+                "Cache entry {Key} holds {Present} bytes but the peer advertised {Total}; restarting the download",
+                record.CacheKey,
+                length,
+                record.TotalBytes);
+            return 0;
+        }
+
+        return length;
+    }
+
+    /// <summary>
+    /// Resolves the <c>.part</c> path for an entry, deriving it when the row has none.
+    /// </summary>
+    /// <param name="record">The cache row.</param>
+    /// <returns>An absolute path.</returns>
+    /// <remarks>
+    /// Every row written by <see cref="CacheStore"/> carries a part path, so this is a fallback for
+    /// hand-inserted or migrated rows only.
+    /// </remarks>
+    private static string ResolvePartPath(CacheEntryRecord record)
+    {
+        if (!string.IsNullOrEmpty(record.PartPath))
+        {
+            return record.PartPath;
+        }
+
+        var directory = Plugin.Instance?.Configuration is { } configuration
+            && !string.IsNullOrWhiteSpace(configuration.CachePath)
+                ? configuration.CachePath
+                : AppContext.BaseDirectory;
+
+        return Path.Combine(
+            directory,
+            string.Create(CultureInfo.InvariantCulture, $"{record.CacheKey}.part"));
+    }
+
+    /// <summary>
+    /// Chooses the name a completed entry should carry.
+    /// </summary>
+    /// <param name="record">The cache row.</param>
+    /// <param name="partPath">The current part path.</param>
+    /// <returns>The final path to rename to.</returns>
+    private static string ResolveFinalPath(CacheEntryRecord record, string partPath)
+    {
+        // A row that already carries a distinct final path keeps it: it was chosen deliberately
+        // (possibly because an earlier rename was blocked and this is the retry), and recomputing
+        // it here could point at a name this file was never published under.
+        if (record.FinalPath is { Length: > 0 } final
+            && !string.Equals(final, partPath, StringComparison.Ordinal))
+        {
+            return final;
+        }
+
+        // HANDOFF §6.2: the final name is simply the part name without the suffix.
+        const string suffix = ".part";
+        if (partPath.EndsWith(suffix, StringComparison.Ordinal))
+        {
+            return partPath[..^suffix.Length];
+        }
+
+        return string.Create(CultureInfo.InvariantCulture, $"{partPath}.complete");
+    }
+}

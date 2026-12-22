@@ -1,0 +1,123 @@
+using System;
+using System.Net.Mime;
+using System.Threading;
+using System.Threading.Tasks;
+using Jellyfin.Plugin.P2PShare.Configuration;
+using Jellyfin.Plugin.P2PShare.Manifest;
+using Jellyfin.Plugin.P2PShare.Peers;
+using MediaBrowser.Common.Api;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+
+namespace Jellyfin.Plugin.P2PShare.Api;
+
+/// <summary>
+/// The endpoints peers call: manifest, info, and blob bytes.
+/// </summary>
+/// <remarks>
+/// <para>
+/// HANDOFF §5: only the manifest and the blob route are genuinely new; auth, item listing,
+/// metadata and images all reuse existing Jellyfin APIs.
+/// </para>
+/// <para>
+/// HANDOFF §4.6: plugin controllers are <b>not</b> <c>[Authorize]</c> by default, so every
+/// action here carries one explicitly. This is a content-disclosure boundary.
+/// </para>
+/// </remarks>
+[ApiController]
+[Authorize]
+[Route("P2PShare")]
+public class PeerShareController : ControllerBase
+{
+    private readonly ShareService _shareService;
+    private readonly PeerAccessValidator _validator;
+    private readonly PluginConfiguration _configuration;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="PeerShareController"/> class.
+    /// </summary>
+    /// <param name="shareService">Manifest builder.</param>
+    /// <param name="validator">Peer authorization check.</param>
+    public PeerShareController(ShareService shareService, PeerAccessValidator validator)
+    {
+        _shareService = shareService;
+        _validator = validator;
+        _configuration = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+    }
+
+    /// <summary>
+    /// Gets the manifest of everything we are willing to serve.
+    /// </summary>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The manifest, or 403 when sharing is off.</returns>
+    [HttpGet("Manifest")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    public async Task<ActionResult<ManifestDocument>> GetManifest(CancellationToken cancellationToken)
+    {
+        if (!_validator.IsAuthorizedPeer(User, out var reason))
+        {
+            return StatusCode(StatusCodes.Status403Forbidden, reason);
+        }
+
+        if (!PeerAccessValidator.IsSharingEnabled(_configuration))
+        {
+            // Sharing is off: say so plainly rather than returning an empty manifest, which
+            // would look like "this peer has nothing" instead of "this peer declined".
+            return StatusCode(StatusCodes.Status403Forbidden, "Sharing is not enabled on this server.");
+        }
+
+        var document = await _shareService.BuildAsync(_configuration, cancellationToken).ConfigureAwait(false);
+        Response.Headers.ETag = ShareService.ComputeETag(document);
+        return document;
+    }
+
+    /// <summary>
+    /// Gets a capabilities handshake, so a peer can report why sharing is unavailable.
+    /// </summary>
+    /// <returns>Basic state about this server's sharing setup.</returns>
+    [HttpGet("Info")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public ActionResult<ShareInfoResponse> GetInfo()
+    {
+        if (!_validator.IsAuthorizedPeer(User, out var reason))
+        {
+            return StatusCode(StatusCodes.Status403Forbidden, reason);
+        }
+
+        var enabled = PeerAccessValidator.IsSharingEnabled(_configuration);
+
+        return new ShareInfoResponse
+        {
+            PluginVersion = typeof(Plugin).Assembly.GetName().Version?.ToString() ?? "0.1.0",
+            SharingEnabled = enabled,
+            SharedLibraryCount = _configuration.Share.LibraryIds.Count,
+            MaxConcurrentUploads = PeerAccessValidator.GetMaxConcurrentUploads(_configuration),
+            Message = enabled
+                ? "Sharing is enabled."
+                : "Sharing is disabled on this server, or no library has been granted."
+        };
+    }
+}
+
+/// <summary>
+/// Response for <c>GET /P2PShare/Info</c>.
+/// </summary>
+public class ShareInfoResponse
+{
+    /// <summary>Gets or sets the plugin version.</summary>
+    public string PluginVersion { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets a value indicating whether sharing is on.</summary>
+    public bool SharingEnabled { get; set; }
+
+    /// <summary>Gets or sets how many libraries are granted.</summary>
+    public int SharedLibraryCount { get; set; }
+
+    /// <summary>Gets or sets the concurrent upload ceiling.</summary>
+    public int MaxConcurrentUploads { get; set; }
+
+    /// <summary>Gets or sets a human-readable explanation.</summary>
+    public string Message { get; set; } = string.Empty;
+}

@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <AssemblyName>Jellyfin.Plugin.P2PShare</AssemblyName>
+    <RootNamespace>Jellyfin.Plugin.P2PShare</RootNamespace>
+    <Version>0.1.0.0</Version>
+    <!-- Jellyfin loads the plugin assembly from the server; never copy server refs locally. -->
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Jellyfin.Controller" Version="12.4.0" ExcludeAssets="runtime" />
+    <PackageReference Include="Jellyfin.Model" Version="12.4.0" ExcludeAssets="runtime" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.1" />
+    <!--
+      Microsoft.Data.Sqlite 11.0.1 resolves SQLitePCLRaw.lib.e_sqlite3 2.1.11 transitively,
+      which carries advisory GHSA-2m69-gcr7-jv3q (high). Pin the current release instead;
+      this package ships only native binaries and has no managed dependencies.
+    -->
+    <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="3.53.3" />
+  </ItemGroup>
+
+
+  <ItemGroup>
+    <!-- The test project exercises internal range semantics directly. -->
+    <InternalsVisibleTo Include="Jellyfin.Plugin.P2PShare.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The config page is served as an embedded resource (HANDOFF §10 phase 7). -->
+    <EmbeddedResource Include="Configuration/configPage.html" />
+  </ItemGroup>
+</Project>

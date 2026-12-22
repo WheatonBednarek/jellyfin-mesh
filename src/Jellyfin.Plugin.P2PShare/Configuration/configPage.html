@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <title>P2P Share</title>
+</head>
+<body>
+<!--
+  P2P Share configuration page.
+
+  HANDOFF §7: never surface the word "channel" in the UI. A peer renders as "Alice's Library".
+  HANDOFF §11: the pairing runbook is the primary workflow this page supports — create a
+  non-admin user per peer, grant libraries, hand over credentials out of band.
+-->
+<div id="P2PShareConfigPage"
+     data-role="page"
+     class="page type-interior pluginConfigurationPage"
+     data-require="emby-input,emby-button,emby-checkbox,emby-select">
+
+    <div data-role="content">
+        <div class="content-primary">
+
+            <div class="sectionTitleContainer flex align-items-center">
+                <h2 class="sectionTitle">P2P Share</h2>
+            </div>
+
+            <p class="fieldDescription">
+                Share media between independent Jellyfin instances. Remote items appear in
+                &ldquo;My Media&rdquo; named after the peer; playing one downloads from that peer
+                while streaming, and the finished file is cached locally.
+            </p>
+
+            <form id="p2pShareForm">
+
+                <!-- ============================ Peers ============================ -->
+                <div class="verticalSection">
+                    <h3 class="sectionTitle">Peers</h3>
+                    <p class="fieldDescription">
+                        Each peer needs a dedicated non-administrator account on <em>their</em>
+                        server. Administrator API keys cannot be scoped and are deliberately not
+                        accepted.
+                    </p>
+
+                    <div id="peersList"></div>
+
+                    <button is="emby-button" type="button" id="addPeerButton"
+                            class="raised block">
+                        <span>Add peer</span>
+                    </button>
+                </div>
+
+                <!-- ============================ Sharing ============================ -->
+                <div class="verticalSection">
+                    <h3 class="sectionTitle">What you share</h3>
+                    <p class="fieldDescription">
+                        Grant whole libraries. Jellyfin enforces this server-side, so a bug in
+                        this plugin cannot widen it.
+                    </p>
+
+                    <label class="checkboxContainer">
+                        <input type="checkbox" id="shareEnabled" is="emby-checkbox" />
+                        <span>Enable sharing</span>
+                    </label>
+
+                    <div id="libraryList"></div>
+
+                    <div class="inputContainer">
+                        <label class="inputLabel" for="maxUploads">Concurrent downloads served</label>
+                        <input type="number" id="maxUploads" is="emby-input" min="1" max="64" />
+                        <div class="fieldDescription">
+                            How many peers may download from you at once.
+                        </div>
+                    </div>
+                </div>
+
+                <!-- ============================ Cache ============================ -->
+                <div class="verticalSection">
+                    <h3 class="sectionTitle">Cache</h3>
+
+                    <div class="inputContainer">
+                        <label class="inputLabel" for="cachePath">Cache folder</label>
+                        <input type="text" id="cachePath" is="emby-input" />
+                        <div class="fieldDescription">
+                            Where downloaded media is stored. Leave blank to use the plugin's own
+                            data folder.
+                        </div>
+                    </div>
+
+                    <div class="inputContainer">
+                        <label class="inputLabel" for="cacheLimitGb">Cache size limit (GB)</label>
+                        <input type="number" id="cacheLimitGb" is="emby-input" min="1" step="1" />
+                        <div class="fieldDescription">
+                            Least-recently-played items are removed first. Items you are watching,
+                            pinned items, and imported items are never removed.
+                        </div>
+                    </div>
+
+                    <div class="inputContainer">
+                        <label class="inputLabel">Currently used</label>
+                        <div id="cacheUsage" class="fieldDescription">Unknown</div>
+                    </div>
+                </div>
+
+                <!-- ============================ Import ============================ -->
+                <div class="verticalSection">
+                    <h3 class="sectionTitle">Import into a library</h3>
+                    <p class="fieldDescription">
+                        When a download completes, it can be hardlinked into a real library so it
+                        becomes a normal item. Hardlinking costs no extra space and leaves the
+                        cached copy working.
+                    </p>
+
+                    <label class="checkboxContainer">
+                        <input type="checkbox" id="sweepEnabled" is="emby-checkbox" />
+                        <span>Run the nightly import sweep</span>
+                    </label>
+
+                    <label class="checkboxContainer">
+                        <input type="checkbox" id="importDryRun" is="emby-checkbox" />
+                        <span>Dry run (show planned paths without writing anything)</span>
+                    </label>
+
+                    <div class="inputContainer">
+                        <label class="inputLabel" for="importPath">Import folder</label>
+                        <input type="text" id="importPath" is="emby-input" />
+                        <div class="fieldDescription">
+                            A folder Jellyfin already scans. Files are named by Jellyfin's
+                            conventions, e.g. <code>Some Film (1999)/Some Film (1999).mkv</code>.
+                        </div>
+                    </div>
+                </div>
+
+                <div>
+                    <button is="emby-button" type="submit" class="raised button-submit block">
+                        <span>Save</span>
+                    </button>
+                </div>
+            </form>
+
+            <div id="p2pShareMessage" style="display:none;" class="fieldDescription"></div>
+        </div>
+    </div>
+
+    <script type="text/javascript">
+        (function () {
+            'use strict';
+
+            var pluginId = '7f3a1c62-9d84-4b21-8e57-2c6d0f9a4b13';
+
+            function apiClient() {
+                return ApiClient;
+            }
+
+            function showMessage(text, isError) {
+                var el = document.querySelector('#p2pShareMessage');
+                el.textContent = text;
+                el.style.display = 'block';
+                el.style.color = isError ? '#c33' : '';
+            }
+
+            // ---- peers -------------------------------------------------------
+
+            function renderPeer(peer, index) {
+                var wrapper = document.createElement('div');
+                wrapper.className = 'p2pPeer';
+                wrapper.style.border = '1px solid rgba(255,255,255,0.1)';
+                wrapper.style.padding = '1em';
+                wrapper.style.marginBottom = '1em';
+
+                wrapper.innerHTML =
+                    '<div class="inputContainer">' +
+                    '  <label class="inputLabel">Name shown to you</label>' +
+                    '  <input type="text" is="emby-input" data-field="name" />' +
+                    '  <div class="fieldDescription">Rendered as &ldquo;&lt;name&gt;\'s Library&rdquo;. ' +
+                    '    Example: <code>Alice</code>.</div>' +
+                    '</div>' +
+                    '<div class="inputContainer">' +
+                    '  <label class="inputLabel">Base URL</label>' +
+                    '  <input type="text" is="emby-input" data-field="baseUrl" ' +
+                    '         placeholder="https://alice.example:8920" />' +
+                    '</div>' +
+                    '<div class="inputContainer">' +
+                    '  <label class="inputLabel">Peer server ID</label>' +
+                    '  <input type="text" is="emby-input" data-field="serverId" />' +
+                    '  <div class="fieldDescription">The peer\'s Dashboard &rarr; Server ID. Used ' +
+                    '    to keep this instance\'s session distinct from other peers\'.</div>' +
+                    '</div>' +
+                    '<div class="inputContainer">' +
+                    '  <label class="inputLabel">Username</label>' +
+                    '  <input type="text" is="emby-input" data-field="username" ' +
+                    '         placeholder="peer-you" />' +
+                    '</div>' +
+                    '<div class="inputContainer">' +
+                    '  <label class="inputLabel">Password</label>' +
+                    '  <input type="password" is="emby-input" data-field="password" />' +
+                    '</div>' +
+                    '<label class="checkboxContainer">' +
+                    '  <input type="checkbox" is="emby-checkbox" data-field="enabled" />' +
+                    '  <span>Enabled</span>' +
+                    '</label>' +
+                    '<label class="checkboxContainer">' +
+                    '  <input type="checkbox" is="emby-checkbox" data-field="autoImport" />' +
+                    '  <span>Import completed watches into my library</span>' +
+                    '</label>' +
+                    '<label class="checkboxContainer">' +
+                    '  <input type="checkbox" is="emby-checkbox" data-field="hideOwnedItems" />' +
+                    '  <span>Hide items I may already own (off by default)</span>' +
+                    '</label>' +
+                    '<button is="emby-button" type="button" class="raised" ' +
+                    '        data-action="remove">' +
+                    '  <span>Remove this peer</span>' +
+                    '</button>';
+
+                wrapper.querySelector('[data-field="name"]').value = peer.Name || '';
+                wrapper.querySelector('[data-field="baseUrl"]').value = peer.BaseUrl || '';
+                wrapper.querySelector('[data-field="serverId"]').value = peer.ServerId || '';
+                wrapper.querySelector('[data-field="username"]').value = peer.Username || '';
+                wrapper.querySelector('[data-field="password"]').value = peer.Password || '';
+                wrapper.querySelector('[data-field="enabled"]').checked = peer.Enabled !== false;
+                wrapper.querySelector('[data-field="autoImport"]').checked = peer.AutoImport !== false;
+                wrapper.querySelector('[data-field="hideOwnedItems"]').checked = !!peer.HideOwnedItems;
+
+                wrapper.querySelector('[data-action="remove"]').addEventListener('click', function () {
+                    wrapper.remove();
+                });
+
+                return wrapper;
+            }
+
+            function readPeers() {
+                var peers = [];
+                var nodes = document.querySelectorAll('#peersList .p2pPeer');
+
+                for (var i = 0; i < nodes.length; i++) {
+                    var node = nodes[i];
+                    var get = function (f) { return node.querySelector('[data-field="' + f + '"]'); };
+
+                    peers.push({
+                        Name: get('name').value,
+                        BaseUrl: get('baseUrl').value,
+                        ServerId: get('serverId').value,
+                        Username: get('username').value,
+                        Password: get('password').value,
+                        Enabled: get('enabled').checked,
+                        AutoImport: get('autoImport').checked,
+                        HideOwnedItems: get('hideOwnedItems').checked
+                    });
+                }
+
+                return peers;
+            }
+
+            // ---- libraries ---------------------------------------------------
+
+            function renderLibraries(config) {
+                var container = document.querySelector('#libraryList');
+                container.innerHTML = '<div class="fieldDescription">Loading libraries&hellip;</div>';
+
+                apiClient().getJSON(apiClient().getUrl('Library/VirtualFolders')).then(function (folders) {
+                    container.innerHTML = '';
+                    var granted = config.Share && config.Share.LibraryIds ? config.Share.LibraryIds : [];
+
+                    if (!folders || folders.length === 0) {
+                        container.innerHTML =
+                            '<div class="fieldDescription">No libraries exist yet.</div>';
+                        return;
+                    }
+
+                    folders.forEach(function (folder) {
+                        var id = (folder.ItemId || folder.Guid || '').toString().replace(/-/g, '');
+                        var checked = granted.some(function (g) {
+                            return g.toString().replace(/-/g, '').toLowerCase() === id.toLowerCase();
+                        });
+
+                        var label = document.createElement('label');
+                        label.className = 'checkboxContainer';
+                        label.innerHTML =
+                            '<input type="checkbox" is="emby-checkbox" data-library-id="' + id + '"' +
+                            (checked ? ' checked' : '') + ' />' +
+                            '<span></span>';
+                        label.querySelector('span').textContent = folder.Name;
+                        container.appendChild(label);
+                    });
+                }).catch(function () {
+                    container.innerHTML =
+                        '<div class="fieldDescription">Could not list libraries.</div>';
+                });
+            }
+
+            function readLibraryIds() {
+                var ids = [];
+                var boxes = document.querySelectorAll('#libraryList input[data-library-id]');
+
+                for (var i = 0; i < boxes.length; i++) {
+                    if (boxes[i].checked) {
+                        ids.push(boxes[i].getAttribute('data-library-id'));
+                    }
+                }
+
+                return ids;
+            }
+
+            // ---- load / save -------------------------------------------------
+
+            function loadConfig() {
+                return apiClient().getPluginConfiguration(pluginId).then(function (config) {
+                    config.Peers = config.Peers || [];
+                    config.Share = config.Share || { Enabled: false, LibraryIds: [], MaxConcurrentUploads: 4 };
+
+                    var list = document.querySelector('#peersList');
+                    list.innerHTML = '';
+                    config.Peers.forEach(function (peer) {
+                        list.appendChild(renderPeer(peer));
+                    });
+
+                    document.querySelector('#shareEnabled').checked = !!config.Share.Enabled;
+                    document.querySelector('#maxUploads').value = config.Share.MaxConcurrentUploads || 4;
+                    document.querySelector('#cachePath').value = config.CachePath || '';
+                    document.querySelector('#cacheLimitGb').value =
+                        Math.max(1, Math.round((config.CacheLimitBytes || 0) / (1024 * 1024 * 1024))) || 100;
+                    document.querySelector('#sweepEnabled').checked = config.EnableNightlyImportSweep !== false;
+                    document.querySelector('#importDryRun').checked = !!config.ImportDryRun;
+                    document.querySelector('#importPath').value = config.ImportPath || '';
+
+                    renderLibraries(config);
+                    loadCacheUsage();
+
+                    return config;
+                });
+            }
+
+            function loadCacheUsage() {
+                apiClient().getJSON(apiClient().getUrl('P2PShare/Status')).then(function (status) {
+                    var used = (status.CacheUsedBytes / (1024 * 1024 * 1024)).toFixed(2);
+                    var text = used + ' GB cached, ' + status.CachedItemCount + ' item(s)';
+                    if (status.PeerCount) {
+                        text += ' — ' + status.PeerCount + ' peer(s) configured';
+                    }
+
+                    document.querySelector('#cacheUsage').textContent = text;
+                }).catch(function () {
+                    document.querySelector('#cacheUsage').textContent = 'Unavailable';
+                });
+            }
+
+            function saveConfig(e) {
+                if (e) {
+                    e.preventDefault();
+                }
+
+                return apiClient().getPluginConfiguration(pluginId).then(function (config) {
+                    config.Peers = readPeers();
+                    config.Share = config.Share || {};
+                    config.Share.Enabled = document.querySelector('#shareEnabled').checked;
+                    config.Share.LibraryIds = readLibraryIds();
+                    config.Share.MaxConcurrentUploads =
+                        parseInt(document.querySelector('#maxUploads').value, 10) || 4;
+                    config.CachePath = document.querySelector('#cachePath').value;
+                    config.CacheLimitBytes =
+                        (parseInt(document.querySelector('#cacheLimitGb').value, 10) || 100) * 1024 * 1024 * 1024;
+                    config.EnableNightlyImportSweep = document.querySelector('#sweepEnabled').checked;
+                    config.ImportDryRun = document.querySelector('#importDryRun').checked;
+                    config.ImportPath = document.querySelector('#importPath').value;
+
+                    return apiClient().updatePluginConfiguration(pluginId, config).then(function () {
+                        showMessage('Saved.', false);
+                        Dashboard.processPluginConfigurationUpdateResult();
+                    });
+                }).catch(function () {
+                    showMessage('Could not save the configuration.', true);
+                });
+            }
+
+            document.querySelector('#p2pShareForm').addEventListener('submit', saveConfig);
+
+            document.querySelector('#addPeerButton').addEventListener('click', function () {
+                document.querySelector('#peersList')
+                    .appendChild(renderPeer({ Enabled: true, AutoImport: true }, 0));
+            });
+
+            loadConfig();
+        })();
+    </script>
+</div>
+</body>
+</html>

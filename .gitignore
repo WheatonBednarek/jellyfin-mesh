@@ -1,0 +1,9 @@
+bin/
+obj/
+.scratch/
+.dotnet-home/
+.nuget-packages/
+*.user
+.dotnet-runtime/
+dist/
+build/
