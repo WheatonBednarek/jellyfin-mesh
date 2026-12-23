@@ -56,8 +56,10 @@ public static class ContentIdentity
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>Lowercase hex sha256.</returns>
     /// <remarks>
-    /// Only called when bytes are genuinely needed (first download), never during a manifest
-    /// build, so a large library does not pay for it up front.
+    /// Normally called only when bytes are genuinely needed (the first download), so a large
+    /// library does not pay for hashing up front. The exception is an explicit opt-in: when
+    /// <c>Share.ComputeHashEagerly</c> is set, the manifest build calls this per item, which is
+    /// exactly the up-front cost the default avoids.
     /// </remarks>
     public static async System.Threading.Tasks.Task<string> ComputeSha256Async(
         string path,

@@ -21,16 +21,22 @@ public sealed class PeerAuthenticator
 {
     private readonly ILogger<PeerAuthenticator> _logger;
     private readonly IHttpClientFactory _httpClientFactory;
+    private readonly PeerAccessValidator _validator;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="PeerAuthenticator"/> class.
     /// </summary>
     /// <param name="logger">Logger.</param>
     /// <param name="httpClientFactory">HTTP client factory.</param>
-    public PeerAuthenticator(ILogger<PeerAuthenticator> logger, IHttpClientFactory httpClientFactory)
+    /// <param name="validator">Supplies the stable, distinct per-peer device id.</param>
+    public PeerAuthenticator(
+        ILogger<PeerAuthenticator> logger,
+        IHttpClientFactory httpClientFactory,
+        PeerAccessValidator validator)
     {
         _logger = logger;
         _httpClientFactory = httpClientFactory;
+        _validator = validator;
     }
 
     /// <summary>
@@ -51,18 +57,44 @@ public sealed class PeerAuthenticator
             return false;
         }
 
-        // A shared constant DeviceId makes peers evict each other's sessions (HANDOFF §4.6).
+        // Derive the device id when it is not set, rather than refusing to authenticate.
+        //
+        // HANDOFF §4.6 requires a STABLE, DISTINCT device id per peer relationship: Jellyfin issues
+        // one token per (UserId, DeviceId), so a shared constant makes two instances evict each
+        // other's sessions. PeerAccessValidator.BuildDeviceId already produces exactly the right
+        // value — p2pshare-<ourServerId>-<peerServerId> — but nothing ever called it, and the
+        // configuration page has no field to type one into. The result was that a fully configured
+        // peer could never authenticate: sync ran, logged "has no DeviceId; refusing to
+        // authenticate", and completed having done nothing.
+        //
+        // Deriving here rather than in the caller means it holds for every path that authenticates,
+        // and an existing installation heals itself on the next sync without editing XML by hand.
         if (string.IsNullOrWhiteSpace(config.DeviceId))
         {
-            _logger.LogWarning("Peer {Peer} has no DeviceId; refusing to authenticate", Describe(config));
-            return false;
+            config.DeviceId = _validator.BuildDeviceId(ResolvePeerIdentity(config));
+            _logger.LogInformation(
+                "Peer {Peer} had no DeviceId; derived {DeviceId}",
+                Describe(config),
+                config.DeviceId);
         }
 
         var http = _httpClientFactory.CreateClient(PeerClientFactory.HttpClientName);
 
-        using var request = new HttpRequestMessage(
-            HttpMethod.Post,
-            new Uri(config.BaseUrl.TrimEnd('/') + "/Users/AuthenticateByName", UriKind.Absolute))
+        // Route through PeerClient so the scheme allowlist applies before credentials are sent.
+        var client = new PeerClient(config, _httpClientFactory.CreateClient(PeerClientFactory.HttpClientName));
+
+        Uri authenticateUri;
+        try
+        {
+            authenticateUri = client.BuildUri("/Users/AuthenticateByName");
+        }
+        catch (InvalidOperationException ex)
+        {
+            _logger.LogWarning(ex, "Peer {Peer} has an unusable base URL", Describe(config));
+            return false;
+        }
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, authenticateUri)
         {
             Content = JsonContent.Create(new
             {
@@ -104,6 +136,12 @@ public sealed class PeerAuthenticator
 
             config.AccessToken = token;
             _logger.LogInformation("Authenticated to peer {Peer}", Describe(config));
+
+            // Persist the token (and any derived device id) so a restart reuses them instead of
+            // authenticating again. Tokens never expire, so this is the difference between one
+            // exchange per peer and one per peer per restart.
+            _logger.TryPersistPeerCredentials();
+
             return true;
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
@@ -116,6 +154,20 @@ public sealed class PeerAuthenticator
 
     private static string Describe(PeerConfig config)
         => string.IsNullOrWhiteSpace(config.Name) ? config.BaseUrl : config.Name;
+
+    /// <summary>
+    /// Gets the identity to key a derived device id on.
+    /// </summary>
+    /// <param name="config">The peer configuration.</param>
+    /// <returns>The peer's server id, or its base URL when the id is not set.</returns>
+    /// <remarks>
+    /// The server id is preferred because it survives the peer moving host or port; the URL is a
+    /// fallback for an unconfigured entry. Either way the value must be STABLE across restarts —
+    /// a device id that changes per run would abandon the previous token and re-authenticate every
+    /// time, which is exactly the churn the stable id exists to avoid.
+    /// </remarks>
+    private static string ResolvePeerIdentity(PeerConfig config)
+        => string.IsNullOrWhiteSpace(config.ServerId) ? config.BaseUrl : config.ServerId;
 
     private sealed class AuthResult
     {

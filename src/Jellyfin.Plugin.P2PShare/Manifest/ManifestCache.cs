@@ -60,6 +60,8 @@ public sealed class ManifestCache
         using var connection = _stateStore.OpenConnection();
         using var transaction = connection.BeginTransaction();
 
+        var stored = 0;
+
         foreach (var item in document.Items)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -67,6 +69,18 @@ public sealed class ManifestCache
             if (string.IsNullOrEmpty(item.IdentitySignature))
             {
                 _logger.LogWarning("Manifest item {ItemId} from {Peer} has no identity signature; skipping", item.ItemId, peerServerId);
+                continue;
+            }
+
+            // The item id is peer-supplied and is later interpolated into an upstream request URL
+            // as OUR authenticated credential's target. Accept only the documented shape, a
+            // 32-character hex Guid in "N" form, so a peer cannot steer that fetch at an arbitrary
+            // path on its own server.
+            if (!IsWellFormedItemId(item.ItemId))
+            {
+                _logger.LogWarning(
+                    "Manifest item from {Peer} has a malformed item id; skipping",
+                    peerServerId);
                 continue;
             }
 
@@ -79,8 +93,7 @@ public sealed class ManifestCache
                      index_number, first_seen_at, last_seen_at)
                 VALUES ($key, $peer, $item, $name, $kind, $runtime, $size, $container, $bitrate,
                         $payload, $year, $series, $parent, $index, $now, $now)
-                ON CONFLICT(cache_key) DO UPDATE SET
-                    peer_server_id = excluded.peer_server_id,
+                ON CONFLICT(peer_server_id, cache_key) DO UPDATE SET
                     peer_item_id   = excluded.peer_item_id,
                     name           = excluded.name,
                     kind           = excluded.kind,
@@ -111,6 +124,7 @@ public sealed class ManifestCache
             command.Parameters.AddWithValue("$index", (object?)item.IndexNumber ?? DBNull.Value);
             command.Parameters.AddWithValue("$now", now);
             command.ExecuteNonQuery();
+            stored++;
         }
 
         using (var peerCommand = connection.CreateCommand())
@@ -129,14 +143,58 @@ public sealed class ManifestCache
             peerCommand.Parameters.AddWithValue("$peer", peerServerId);
             peerCommand.Parameters.AddWithValue("$now", now);
             peerCommand.Parameters.AddWithValue("$etag", ShareService.ComputeETag(document));
-            peerCommand.Parameters.AddWithValue("$count", document.Items.Count);
+            // The count we actually accepted, not what the peer claimed: item_count drives the
+            // channel's data version, and reporting advertised-but-rejected items would make it
+            // disagree with the rows that exist.
+            peerCommand.Parameters.AddWithValue("$count", stored);
             peerCommand.ExecuteNonQuery();
         }
 
         transaction.Commit();
 
-        _logger.LogInformation("Stored {Count} manifest items for peer {Peer}", document.Items.Count, peerServerId);
-        return document.Items.Count;
+        if (stored != document.Items.Count)
+        {
+            _logger.LogWarning(
+                "Peer {Peer} advertised {Advertised} items but only {Stored} were usable; the rest were skipped",
+                peerServerId,
+                document.Items.Count,
+                stored);
+        }
+
+        _logger.LogInformation("Stored {Count} manifest items for peer {Peer}", stored, peerServerId);
+        return stored;
+    }
+
+    /// <summary>
+    /// Determines whether a peer-supplied item id has the expected shape.
+    /// </summary>
+    /// <param name="itemId">The candidate id.</param>
+    /// <returns>True when it is a 32-character hexadecimal Guid.</returns>
+    /// <remarks>
+    /// Jellyfin serialises ids in the 32-character "N" form (no dashes). Anything else cannot be a
+    /// real item id, and since this value is concatenated into a URL we call with our own token,
+    /// rejecting it here keeps a hostile peer from choosing what we ask its server for.
+    /// </remarks>
+    public static bool IsWellFormedItemId(string? itemId)
+    {
+        if (itemId is null || itemId.Length != 32)
+        {
+            return false;
+        }
+
+        foreach (var character in itemId)
+        {
+            var isHex = (character >= '0' && character <= '9')
+                || (character >= 'a' && character <= 'f')
+                || (character >= 'A' && character <= 'F');
+
+            if (!isHex)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -153,7 +211,9 @@ public sealed class ManifestCache
     /// <returns>The stored items.</returns>
     public IReadOnlyList<StoredManifestItem> GetItemsForPeer(string peerServerId)
         => Query(
-            "SELECT cache_key, peer_server_id, peer_item_id, name, kind, size_bytes, payload_json, last_seen_at FROM manifest_item WHERE peer_server_id = $peer",
+            "SELECT cache_key, peer_server_id, peer_item_id, name, kind, size_bytes, payload_json, last_seen_at "
+            + "FROM manifest_item WHERE peer_server_id = $peer "
+            + "ORDER BY name COLLATE NOCASE, cache_key",
             command => command.Parameters.AddWithValue("$peer", peerServerId));
 
     /// <summary>
@@ -161,13 +221,43 @@ public sealed class ManifestCache
     /// </summary>
     /// <param name="cacheKey">Identity signature.</param>
     /// <returns>The item, or null.</returns>
+    /// <remarks>
+    /// The key is no longer unique on its own: two peers offering identical content legitimately
+    /// produce the same signature. The owner is disambiguated by the deterministic secondary
+    /// ordering below, so a given key always resolves to the same peer across calls — necessary
+    /// because callers use the result to decide which server to fetch bytes from.
+    /// </remarks>
     public StoredManifestItem? GetItem(string cacheKey)
     {
         ArgumentException.ThrowIfNullOrEmpty(cacheKey);
 
         return Query(
-            "SELECT cache_key, peer_server_id, peer_item_id, name, kind, size_bytes, payload_json, last_seen_at FROM manifest_item WHERE cache_key = $key",
+            "SELECT cache_key, peer_server_id, peer_item_id, name, kind, size_bytes, payload_json, last_seen_at "
+            + "FROM manifest_item WHERE cache_key = $key "
+            + "ORDER BY peer_server_id",
             command => command.Parameters.AddWithValue("$key", cacheKey))
+            .FirstOrDefault();
+    }
+
+    /// <summary>
+    /// Looks up a single item by cache key within one peer.
+    /// </summary>
+    /// <param name="peerServerId">The owning peer's server id.</param>
+    /// <param name="cacheKey">Identity signature.</param>
+    /// <returns>The item, or null.</returns>
+    public StoredManifestItem? GetItemForPeer(string peerServerId, string cacheKey)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(peerServerId);
+        ArgumentException.ThrowIfNullOrEmpty(cacheKey);
+
+        return Query(
+            "SELECT cache_key, peer_server_id, peer_item_id, name, kind, size_bytes, payload_json, last_seen_at "
+            + "FROM manifest_item WHERE cache_key = $key AND peer_server_id = $peer",
+            command =>
+            {
+                command.Parameters.AddWithValue("$key", cacheKey);
+                command.Parameters.AddWithValue("$peer", peerServerId);
+            })
             .FirstOrDefault();
     }
 
@@ -190,6 +280,107 @@ public sealed class ManifestCache
         command.Parameters.AddWithValue("$error", error ?? string.Empty);
         command.ExecuteNonQuery();
         return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Records that a peer answered, without rewriting its catalogue.
+    /// </summary>
+    /// <param name="peerServerId">Peer server id.</param>
+    /// <returns>A task.</returns>
+    /// <remarks>
+    /// Needed for the 304 path: an unchanged manifest is still a successful sync, and leaving the
+    /// row marked unreachable would report a healthy peer as offline.
+    /// </remarks>
+    public Task MarkReachableAsync(string peerServerId)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(peerServerId);
+
+        using var connection = _stateStore.OpenConnection();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            UPDATE peer_state
+            SET reachable = 1, last_sync_at = $now, last_error = NULL
+            WHERE server_id = $peer
+            """;
+        command.Parameters.AddWithValue("$peer", peerServerId);
+        command.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        command.ExecuteNonQuery();
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Gets the stored manifest etag for a peer, if one was recorded.
+    /// </summary>
+    /// <param name="peerServerId">Peer server id.</param>
+    /// <returns>The etag, or null.</returns>
+    /// <remarks>
+    /// Durable, unlike the etag kept on the configuration object: Jellyfin replaces the
+    /// configuration instance on every save, which silently discarded anything written to it.
+    /// </remarks>
+    public string? GetStoredEtag(string peerServerId)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(peerServerId);
+
+        using var connection = _stateStore.OpenConnection();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT manifest_etag FROM peer_state WHERE server_id = $peer";
+        command.Parameters.AddWithValue("$peer", peerServerId);
+
+        var value = command.ExecuteScalar();
+        return value is null or DBNull ? null : (string)value;
+    }
+
+    /// <summary>
+    /// Gets a token that changes whenever the stored catalogue changes.
+    /// </summary>
+    /// <returns>An opaque change token.</returns>
+    /// <remarks>
+    /// <para>
+    /// Backs the channel's <c>DataVersion</c>. The previous implementation derived it from
+    /// <c>PeerConfig.ManifestEtag</c>, which was assigned in memory and never persisted — and
+    /// Jellyfin replaces the configuration object on save (BasePluginOfT.cs:163-172), so the value
+    /// was routinely empty. A constant DataVersion is not cosmetic: ChannelManager hashes it into
+    /// its on-disk channel cache filename, so a stale value means the item list is served from
+    /// cache indefinitely and newly synced manifests never appear.
+    /// </para>
+    /// <para>
+    /// Read from the database so it changes exactly when the data does, and survives a restart.
+    /// </para>
+    /// </remarks>
+    public string GetCatalogueVersion()
+    {
+        try
+        {
+            using var connection = _stateStore.OpenConnection();
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                SELECT
+                    (SELECT COUNT(*) FROM manifest_item),
+                    (SELECT COALESCE(MAX(last_seen_at), '') FROM manifest_item),
+                    (SELECT COALESCE(SUM(item_count), 0) FROM peer_state)
+                """;
+
+            using var reader = command.ExecuteReader();
+            if (!reader.Read())
+            {
+                return "p2pshare-empty";
+            }
+
+            var count = reader.GetInt64(0);
+            var newest = reader.GetString(1);
+            var advertised = reader.GetInt64(2);
+
+            return string.Create(
+                CultureInfo.InvariantCulture,
+                $"p2pshare-{count}-{advertised}-{newest}");
+        }
+        catch (Exception ex) when (ex is Microsoft.Data.Sqlite.SqliteException or InvalidOperationException)
+        {
+            // A database that cannot be read must not make the channel version flap between
+            // values on every call; report a stable constant instead.
+            _logger.LogWarning(ex, "Could not read the catalogue version for the channel data version");
+            return "p2pshare-unknown";
+        }
     }
 
     private List<StoredManifestItem> Query(string sql, Action<Microsoft.Data.Sqlite.SqliteCommand>? bind = null)

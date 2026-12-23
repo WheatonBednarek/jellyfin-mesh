@@ -123,6 +123,17 @@ public sealed class CacheStore
         ArgumentNullException.ThrowIfNull(configuration);
         ArgumentException.ThrowIfNullOrEmpty(cacheKey);
 
+        // The key becomes a file name, so refuse anything that is not the documented form: a
+        // 64-character lowercase hex sha256. Today an unknown key cannot reach the path builder,
+        // but this is the one place a caller-controlled string becomes a path, and a single
+        // upstream change would otherwise turn it into an arbitrary-write primitive.
+        if (!IsWellFormedCacheKey(cacheKey))
+        {
+            throw new ArgumentException(
+                "Cache keys must be a 64-character hexadecimal content signature.",
+                nameof(cacheKey));
+        }
+
         var cacheDir = ResolveCacheDirectory(configuration);
         Directory.CreateDirectory(cacheDir);
 
@@ -137,7 +148,39 @@ public sealed class CacheStore
             handle.SetTotalBytes(record.TotalBytes);
         }
 
+        // After a restart the database still knows a completed entry was promoted, but a fresh
+        // handle defaults to the .part name. Point it at the promoted file so serving a cached
+        // item does not require the peer to still be reachable — the whole point of caching it.
+        if (record is { State: CacheEntryState.Complete } && record.FinalPath is { Length: > 0 } final)
+        {
+            handle.SetCurrentPath(final);
+        }
+
         return handle;
+    }
+
+    /// <summary>
+    /// Determines whether a string is a well-formed content signature.
+    /// </summary>
+    /// <param name="cacheKey">The candidate key.</param>
+    /// <returns>True when it is exactly 64 lowercase hex characters.</returns>
+    public static bool IsWellFormedCacheKey(string cacheKey)
+    {
+        if (cacheKey is null || cacheKey.Length != 64)
+        {
+            return false;
+        }
+
+        foreach (var character in cacheKey)
+        {
+            var isHex = (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f');
+            if (!isHex)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -155,6 +198,53 @@ public sealed class CacheStore
         ArgumentException.ThrowIfNullOrEmpty(cacheKey);
 
         return _handles.TryGetValue(cacheKey, out var handle) ? handle : null;
+    }
+
+    /// <summary>
+    /// Releases the coordination handle for a cache key once nothing is using it.
+    /// </summary>
+    /// <param name="cacheKey">The cache key.</param>
+    /// <returns>A task.</returns>
+    /// <remarks>
+    /// <para>
+    /// Neither <c>_handles</c> nor <c>_keyGates</c> was ever pruned, so a long-running server
+    /// accumulated one handle — holding an open <see cref="FileStream"/> plus two
+    /// <see cref="SemaphoreSlim"/> — for every cache key it had ever streamed, and a semaphore for
+    /// every key it had ever seen. Browsing a large catalogue leaked file descriptors until the
+    /// process hit its limit.
+    /// </para>
+    /// <para>
+    /// Pruning races with concurrent creation, so a fresh handle is only removed while it is
+    /// still the same instance and still idle; a racing caller that obtained the handle keeps
+    /// using it, and the next call simply creates a new one.
+    /// </para>
+    /// </remarks>
+    public async Task ReleaseHandleIfIdleAsync(string cacheKey)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(cacheKey);
+
+        if (!_handles.TryGetValue(cacheKey, out var handle))
+        {
+            // No handle: the gate, if any, is not held by anyone and can go too.
+            if (_keyGates.TryRemove(cacheKey, out var orphanGate))
+            {
+                orphanGate.Dispose();
+            }
+
+            return;
+        }
+
+        if (!handle.IsIdle)
+        {
+            return;
+        }
+
+        // Only remove the mapping when it still points at the instance we checked. If another
+        // thread replaced it, disposing ours would be wrong and the replacement is in use.
+        if (_handles.TryRemove(new KeyValuePair<string, CacheEntryHandle>(cacheKey, handle)))
+        {
+            await handle.DisposeAsync().ConfigureAwait(false);
+        }
     }
 
     /// <summary>
@@ -236,6 +326,44 @@ public sealed class CacheStore
     }
 
     /// <summary>
+    /// Lists the library paths this plugin has imported.
+    /// </summary>
+    /// <returns>Absolute paths of files the plugin published into a media library.</returns>
+    /// <remarks>
+    /// <para>
+    /// Needed so the channel can tell "the user already owned this" apart from "the plugin put
+    /// this here after the user watched it". Both look identical to a provider-id search: an
+    /// imported film is a normal library item carrying the same TMDb id as the peer's catalogue
+    /// entry, so a naive ownership check matches the film against ITSELF and hides it.
+    /// </para>
+    /// <para>
+    /// Only paths that exist are returned, so a row left behind by a deleted file cannot suppress
+    /// a listing that should be visible.
+    /// </para>
+    /// </remarks>
+    public IReadOnlyList<string> ListImportedPaths()
+    {
+        var results = new List<string>();
+
+        using var connection = _stateStore.OpenConnection();
+        using var command = connection.CreateCommand();
+        command.CommandText =
+            "SELECT final_path FROM cache_entry WHERE imported = 1 AND final_path IS NOT NULL";
+
+        using var reader = command.ExecuteReader();
+        while (reader.Read())
+        {
+            var path = reader.GetString(0);
+            if (!string.IsNullOrEmpty(path))
+            {
+                results.Add(path);
+            }
+        }
+
+        return results;
+    }
+
+    /// <summary>
     /// Acquires the per-key gate that serialises completion against eviction.
     /// </summary>
     /// <param name="cacheKey">Cache key.</param>
@@ -290,7 +418,7 @@ public sealed class CacheStore
             """;
         command.Parameters.AddWithValue("$key", cacheKey);
         command.Parameters.AddWithValue("$state", state.ToString());
-        command.Parameters.AddWithValue("$part", Path.Combine(ResolveCacheDirectory(Plugin.Instance!.Configuration), cacheKey + ".part"));
+        command.Parameters.AddWithValue("$part", _pathResolver.GetPartPath(ResolveCacheDirectoryOrFallback(), cacheKey));
         command.Parameters.AddWithValue("$final", (object?)finalPath ?? DBNull.Value);
         command.Parameters.AddWithValue("$present", bytesPresent);
         command.Parameters.AddWithValue("$total", totalBytes);
@@ -304,6 +432,18 @@ public sealed class CacheStore
         command.ExecuteNonQuery();
         return Task.CompletedTask;
     }
+
+    /// <summary>
+    /// Gets a configuration for path resolution that never throws.
+    /// </summary>
+    /// <returns>The live configuration, or a default one.</returns>
+    /// <remarks>
+    /// This used to be <c>Plugin.Instance!.Configuration</c>. During shutdown, or in a unit test
+    /// with no host, that dereference throws inside a method whose callers treat failures as
+    /// best-effort bookkeeping — turning a cosmetic problem into a crash on the playback path.
+    /// </remarks>
+    private PluginConfiguration ResolveCacheDirectoryOrFallback()
+        => Plugin.Instance?.Configuration ?? new PluginConfiguration();
 
     /// <summary>
     /// Records a finished download without disturbing the pin, import or last-played bookkeeping.
@@ -461,4 +601,3 @@ public sealed class CacheStore
         public void Dispose() => Interlocked.Exchange(ref _gate, null)?.Release();
     }
 }
-

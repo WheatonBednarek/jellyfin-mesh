@@ -1,11 +1,12 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.P2PShare.Cache;
 using Jellyfin.Plugin.P2PShare.Configuration;
+using Jellyfin.Plugin.P2PShare.Storage;
 using MediaBrowser.Model.Tasks;
+using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.P2PShare.Cache;
 
@@ -20,14 +21,18 @@ namespace Jellyfin.Plugin.P2PShare.Cache;
 public class CacheEvictionTask : IScheduledTask
 {
     private readonly CacheEvictor _evictor;
+    private readonly ILogger<CacheEvictionTask> _logger;
+    private readonly SingleRunGuard _runGuard = new();
 
     /// <summary>
     /// Initializes a new instance of the <see cref="CacheEvictionTask"/> class.
     /// </summary>
     /// <param name="evictor">The evictor.</param>
-    public CacheEvictionTask(CacheEvictor evictor)
+    /// <param name="logger">Logger.</param>
+    public CacheEvictionTask(CacheEvictor evictor, ILogger<CacheEvictionTask> logger)
     {
         _evictor = evictor;
+        _logger = logger;
     }
 
     /// <inheritdoc />
@@ -49,18 +54,32 @@ public class CacheEvictionTask : IScheduledTask
     {
         var configuration = Plugin.Instance?.Configuration ?? new PluginConfiguration();
 
-        var result = await _evictor.EvictToLimitAsync(configuration, cancellationToken).ConfigureAwait(false);
-
-        if (result.EvictedKeys.Count > 0)
+        // Two overlapping eviction passes each measure the cache before the other has finished
+        // deleting, so the second can reclaim well past the configured ceiling.
+        if (!_runGuard.TryEnter(out var scope))
         {
-            // Logged as an information line rather than a warning: trimming is routine.
-            System.Diagnostics.Debug.WriteLine(
-                string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"P2P Share cache trimmed: {result.EvictedKeys.Count} item(s), {result.BytesReclaimed} bytes reclaimed."));
+            _logger.LogInformation("A cache eviction pass is already running; skipping this invocation");
+            progress?.Report(100);
+            return;
         }
 
-        progress?.Report(100);
+        using (scope)
+        {
+            var result = await _evictor.EvictToLimitAsync(configuration, cancellationToken).ConfigureAwait(false);
+
+            if (result.EvictedKeys.Count > 0)
+            {
+                // Logged through ILogger, not Debug.WriteLine: the previous version wrote to the
+                // debugger, which does not exist in a Release server, so the summary was invisible
+                // in exactly the deployment where an operator needs it.
+                _logger.LogInformation(
+                    "Cache trimmed: {Count} item(s), {Bytes} bytes reclaimed",
+                    result.EvictedKeys.Count,
+                    result.BytesReclaimed);
+            }
+
+            progress?.Report(100);
+        }
     }
 
     /// <inheritdoc />

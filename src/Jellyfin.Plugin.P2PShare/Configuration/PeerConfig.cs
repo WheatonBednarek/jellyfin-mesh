@@ -85,8 +85,4 @@ public class PeerConfig
     /// <remarks>HANDOFF §6.4: opt-in, defaults off. Never auto-hide.</remarks>
     public bool HideOwnedItems { get; set; }
 
-    /// <summary>
-    /// Gets or sets the manifest etag last seen from this peer, for cheap change detection.
-    /// </summary>
-    public string ManifestEtag { get; set; } = string.Empty;
 }

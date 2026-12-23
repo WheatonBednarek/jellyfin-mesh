@@ -1,4 +1,5 @@
 using System;
+using System.Net.Http;
 using Jellyfin.Plugin.P2PShare.Cache;
 using Jellyfin.Plugin.P2PShare.Channel;
 using Jellyfin.Plugin.P2PShare.Import;
@@ -34,8 +35,34 @@ public class ServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<StateStore>();
         serviceCollection.AddSingleton<CachePathResolver>();
 
+        // Peer transport. Configured explicitly, because the default client Jellyfin hands out is
+        // wrong for this workload in a way that hangs the player.
+        //
+        //   * HttpClient.Timeout defaults to 100s and is an OVERALL budget covering the whole
+        //     response body, so it cannot be left in place for a multi-gigabyte download, and it
+        //     is not a connect timeout either.
+        //   * Jellyfin's default primary handler is HappyEyeballs with a ConnectCallback that has
+        //     NO ConnectTimeout (Jellyfin.Networking/HttpClientExtension.cs). Against a peer whose
+        //     address is black-holed — a firewall DROP, a stopped container on a stale IP — the
+        //     connect hangs indefinitely, so the stream request never returns and the user sees a
+        //     spinner forever instead of an error. HANDOFF §8 requires fail-fast.
+        //
+        // So: no overall timeout (long downloads are legitimate), a bounded connect timeout, and
+        // a pooled-connection lifetime so DNS changes and a re-pointed peer are picked up.
+        serviceCollection.AddHttpClient(PeerClientFactory.HttpClientName)
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+            {
+                ConnectTimeout = TimeSpan.FromSeconds(10),
+                PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+                AllowAutoRedirect = false
+            })
+            .ConfigureHttpClient(client => client.Timeout = Timeout.InfiniteTimeSpan);
+
         // Peer transport and manifest handling.
         serviceCollection.AddSingleton<PeerAccessValidator>();
+        serviceCollection.AddSingleton(sp => new PeerUploadLimiter(
+            PeerAccessValidator.GetMaxConcurrentUploads(
+                Plugin.Instance?.Configuration ?? new Configuration.PluginConfiguration())));
         serviceCollection.AddSingleton<PeerAuthenticator>();
         serviceCollection.AddSingleton<PeerClientFactory>();
         serviceCollection.AddSingleton<ManifestCache>();

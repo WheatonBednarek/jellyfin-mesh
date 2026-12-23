@@ -95,7 +95,7 @@ public sealed class ManifestService
             {
                 // Never let one peer break the run.
                 _logger.LogWarning(ex, "Manifest sync failed for peer {Peer}", Describe(peer));
-                await _cache.MarkUnreachableAsync(ResolvePeerId(peer), ex.Message).ConfigureAwait(false);
+                await _cache.MarkUnreachableAsync(peer.ResolvePeerId(), ex.Message).ConfigureAwait(false);
             }
 
             progress?.Report((i + 1) * 100.0 / peers.Count);
@@ -114,7 +114,7 @@ public sealed class ManifestService
     {
         ArgumentNullException.ThrowIfNull(peer);
 
-        var peerId = ResolvePeerId(peer);
+        var peerId = peer.ResolvePeerId();
 
         if (string.IsNullOrWhiteSpace(peer.BaseUrl))
         {
@@ -136,9 +136,28 @@ public sealed class ManifestService
         using var request = new HttpRequestMessage(HttpMethod.Get, client.BuildUri("/P2PShare/Manifest"));
         ApplyAuth(request, peer);
 
+        // Cheap change detection, which the code has always advertised but never performed: the
+        // peer sets an ETag on this route, so send it back and let the peer answer 304. Without
+        // this every sync downloaded, re-serialized and re-wrote the entire catalogue even when
+        // nothing had changed.
+        var storedEtag = _cache.GetStoredEtag(peerId);
+        if (!string.IsNullOrEmpty(storedEtag))
+        {
+            request.Headers.TryAddWithoutValidation("If-None-Match", storedEtag);
+        }
+
         using var response = await client.Http
             .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
             .ConfigureAwait(false);
+
+        if (response.StatusCode == HttpStatusCode.NotModified)
+        {
+            // Unchanged: refresh the liveness row so the peer is not reported as unreachable just
+            // because it had nothing new to say.
+            _logger.LogDebug("Peer {Peer} manifest is unchanged", Describe(peer));
+            await _cache.MarkReachableAsync(peerId).ConfigureAwait(false);
+            return true;
+        }
 
         if (response.StatusCode == HttpStatusCode.Unauthorized)
         {
@@ -201,7 +220,6 @@ public sealed class ManifestService
         }
 
         await _cache.ReplacePeerManifestAsync(peerId, document, cancellationToken).ConfigureAwait(false);
-        peer.ManifestEtag = ShareService.ComputeETag(document);
         return true;
     }
 
@@ -213,9 +231,6 @@ public sealed class ManifestService
             request.Headers.TryAddWithoutValidation("Authorization", "MediaBrowser Token=\"" + peer.AccessToken + "\"");
         }
     }
-
-    private static string ResolvePeerId(PeerConfig peer)
-        => string.IsNullOrWhiteSpace(peer.ServerId) ? peer.BaseUrl : peer.ServerId;
 
     private static string Describe(PeerConfig peer)
         => string.IsNullOrWhiteSpace(peer.Name) ? peer.BaseUrl : peer.Name;

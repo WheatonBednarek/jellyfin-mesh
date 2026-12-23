@@ -170,6 +170,12 @@ public sealed class CacheEvictor
                     continue;
                 }
 
+                // Retire the coordination handle now the bytes are gone. The handle owns an open
+                // FileStream and two semaphores, and neither the handle table nor the per-key gate
+                // table was ever pruned — so a long-running server leaked one file descriptor per
+                // distinct key it had ever streamed until it exhausted the limit.
+                await _cacheStore.ReleaseHandleIfIdleAsync(record.CacheKey).ConfigureAwait(false);
+
                 currentBytes -= reclaimed;
                 result.BytesReclaimed += reclaimed;
                 result.EvictedKeys.Add(record.CacheKey);
@@ -225,9 +231,12 @@ public sealed class CacheEvictor
 
         if (record.Imported)
         {
-            // HANDOFF §6.2/§6.3: imported items are permanently exempt. The hardlink keeps the
-            // bytes alive, but the library item and the cache entry are the same inode, and the
-            // handoff is explicit that an imported item is never the thing we reclaim.
+            // HANDOFF §6.2/§6.3: imported items are permanently exempt.
+            //
+            // This also protects the library copy. A completed entry is published straight into
+            // the library, so its FinalPath is a real library file rather than a name inside the
+            // cache directory — and the guard in DeleteEntry refuses any path outside the cache,
+            // so eviction could not remove it even if this exemption were lifted.
             reason = "imported";
             return false;
         }
@@ -360,8 +369,12 @@ public sealed class CacheEvictor
 
             return candidate.StartsWith(prefix, StringComparison.Ordinal);
         }
-        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException
+                                    or IOException or UnauthorizedAccessException)
         {
+            // IOException/UnauthorizedAccessException are reachable from GetFullPath on some
+            // configurations; letting one escape aborted the entire eviction pass rather than
+            // skipping the single dubious row.
             return false;
         }
     }

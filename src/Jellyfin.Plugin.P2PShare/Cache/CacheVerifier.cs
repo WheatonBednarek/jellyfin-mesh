@@ -29,6 +29,8 @@ public sealed class CacheVerifier
 {
     private readonly CacheStore _cacheStore;
     private readonly CachePathResolver _pathResolver;
+    private readonly Import.ImportPlanner _importPlanner;
+    private readonly Manifest.ManifestCache _manifestCache;
     private readonly ILogger<CacheVerifier> _logger;
 
     /// <summary>
@@ -39,10 +41,14 @@ public sealed class CacheVerifier
     public CacheVerifier(
         CacheStore cacheStore,
         CachePathResolver pathResolver,
+        Import.ImportPlanner importPlanner,
+        Manifest.ManifestCache manifestCache,
         ILogger<CacheVerifier> logger)
     {
         _cacheStore = cacheStore;
         _pathResolver = pathResolver;
+        _importPlanner = importPlanner;
+        _manifestCache = manifestCache;
         _logger = logger;
     }
 
@@ -118,6 +124,19 @@ public sealed class CacheVerifier
 
             var actualSha256 = await VerifyAsync(partPath, ct).ConfigureAwait(false);
 
+            // SECURITY NOTE, deliberately recorded rather than silently assumed.
+            //
+            // `expectedSha256` comes from the SAME peer that supplied the bytes, so a match proves
+            // only that the transfer was not corrupted in flight — it is a transport-integrity
+            // check, NOT an authenticity control. A malicious peer can always publish a manifest
+            // whose hash matches the content it serves. There is no trust anchor available here
+            // without an out-of-band exchange between operators, so this code deliberately does
+            // not pretend to offer one. What it does guarantee is that a TRUNCATED or corrupted
+            // download is never promoted, which is the failure mode that actually occurs.
+            //
+            // The hash is frequently absent, too: `ShareConfig.ComputeHashEagerly` defaults to
+            // false, so peers usually advertise no hash at all and this whole comparison is
+            // skipped. Verification is therefore "best effort, when the peer chose to publish".
             if (!string.IsNullOrEmpty(expectedSha256)
                 && !string.Equals(expectedSha256, actualSha256, StringComparison.OrdinalIgnoreCase))
             {
@@ -145,10 +164,34 @@ public sealed class CacheVerifier
             }
 
             var finalPath = partPath;
-            var wantFinalPath = ResolveFinalPath(record, partPath);
+
+            // Promote STRAIGHT INTO THE LIBRARY when an import path is configured.
+            //
+            // This is the single location design: the downloaded bytes are renamed once, to the
+            // name and folder the library will scan, and playback then reads them from there. No
+            // hardlink and no second copy exist anywhere, so the film occupies exactly one place
+            // on disk.
+            //
+            // The previous design promoted inside the cache directory and then HARDLINKED into the
+            // library. That was an optimisation to avoid a second copy, but it made the import
+            // target's filesystem layout load-bearing: a hardlink cannot cross a Docker mount
+            // root, and it failed with EXDEV even between two mounts backing the identical host
+            // directory. The plugin degraded that to a full copy, so the "optimisation" silently
+            // doubled storage whenever the layout was not exactly right — and it forced the cache
+            // and the library to share a mount forever.
+            //
+            // Moving instead of linking removes the constraint entirely: the library can live on
+            // any filesystem, and there is still only ever one copy of the bytes.
+            var libraryPath = ResolveLibraryPath(record);
+            var wantFinalPath = libraryPath ?? ResolveFinalPath(record, partPath);
 
             try
             {
+                if (libraryPath is not null)
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(libraryPath)!);
+                }
+
                 // HANDOFF §6.2: atomic publish. Overwrite is safe because a previous promotion of
                 // the same content-hash key produced byte-identical content.
                 File.Move(partPath, wantFinalPath, overwrite: true);
@@ -172,6 +215,15 @@ public sealed class CacheVerifier
             // does not exist poisons every later attempt, because FinalPath takes priority when
             // choosing where to promote to.
             var recordedFinalPath = File.Exists(finalPath) ? finalPath : null;
+
+            // Tell the live handle where the bytes went. The handle is cached for the process
+            // lifetime and is what every reader opens, so leaving it pointing at the now-vanished
+            // .part name made playback of a fully downloaded, verified film fail with
+            // FileNotFoundException on the very next read.
+            if (recordedFinalPath is not null)
+            {
+                _cacheStore.GetLiveHandle(record.CacheKey)?.SetCurrentPath(recordedFinalPath);
+            }
 
             _cacheStore.UpdateCompletion(
                 record.CacheKey,
@@ -209,7 +261,13 @@ public sealed class CacheVerifier
     /// A file longer than the advertised total is a torn or mismatched download, so it reports 0
     /// to force a clean restart rather than appending to bytes of unknown provenance.
     /// </remarks>
-    public long GetResumableOffset(CacheEntryRecord record)
+    /// <remarks>
+    /// Retained as a tested helper even though the live resume path is
+    /// <see cref="CacheEntryHandle"/>'s constructor: that constructor seeds its extent from the
+    /// file length, and it applies the same oversized-file rejection below via
+    /// <see cref="CacheEntryHandle.SetTotalBytes"/> so a torn download cannot be appended to.
+    /// </remarks>
+    internal long GetResumableOffset(CacheEntryRecord record)
     {
         ArgumentNullException.ThrowIfNull(record);
 
@@ -248,6 +306,68 @@ public sealed class CacheVerifier
         }
 
         return length;
+    }
+
+    /// <summary>
+    /// Computes where a completed entry should be published inside the media library.
+    /// </summary>
+    /// <param name="record">The cache row being completed.</param>
+    /// <returns>The library path, or null when no import path is configured.</returns>
+    /// <remarks>
+    /// <para>
+    /// Returns null unless an import path is configured, is present on disk, and the item can be
+    /// resolved in the catalogue. Any of those missing means "leave the bytes in the cache",
+    /// which is always safe: playback works from there and the nightly sweep can import later.
+    /// </para>
+    /// <para>
+    /// Deliberately does NOT consult the auto-import toggle or the size cap. Those control
+    /// whether a film is <em>adopted into the library</em>, which is a policy decision the sweep
+    /// already owns. This method answers only "where would it go", and refusing to publish here
+    /// would leave a complete, verified file stranded in a cache that the evictor will not
+    /// reclaim — the worst of both outcomes.
+    /// </para>
+    /// </remarks>
+    private string? ResolveLibraryPath(CacheEntryRecord record)
+    {
+        var configuration = Plugin.Instance?.Configuration;
+        if (configuration is null || string.IsNullOrWhiteSpace(configuration.ImportPath))
+        {
+            return null;
+        }
+
+        // A row that already names a library path is done; do not compute it twice.
+        if (record.FinalPath is { Length: > 0 } existing
+            && !existing.EndsWith(".part", StringComparison.Ordinal)
+            && File.Exists(existing))
+        {
+            return existing;
+        }
+
+        var stored = _manifestCache.GetItem(record.CacheKey);
+        if (stored is null)
+        {
+            // No catalogue entry: the peer's listing is gone, so we cannot name the file. Leaving
+            // it in the cache is correct; the name is unrecoverable anyway.
+            return null;
+        }
+
+        try
+        {
+            var plan = _importPlanner.Plan(
+                stored.Item,
+                record.CacheKey,
+                record.PartPath,
+                configuration.ImportPath);
+
+            return plan.IsActionable && plan.DestinationPath.Length > 0
+                ? plan.DestinationPath
+                : null;
+        }
+        catch (Exception ex) when (ex is IOException or ArgumentException or NotSupportedException)
+        {
+            _logger.LogWarning(ex, "Could not compute a library path for {Key}", record.CacheKey);
+            return null;
+        }
     }
 
     /// <summary>

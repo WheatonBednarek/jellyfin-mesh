@@ -9,3 +9,17 @@ dist/
 build/
 docker/data/
 docker/p2p-tokens.env
+
+# Test media. gift/ is ~13 GB of real video and docker/media/ holds hardlinks into it, so neither
+# belongs in version control: the repository would balloon permanently, and a clone would spend
+# minutes pulling content that has nothing to do with the plugin. The rig rebuilds its media links
+# from gift/, which is itself kept outside the repository.
+gift/
+docker/media/
+
+# Working files from manual testing: API tokens, downloaded segments, saved responses. Several
+# carry live credentials, so they must never be committed.
+docker/.*
+
+# Local scratch space for build experiments.
+.tmp/

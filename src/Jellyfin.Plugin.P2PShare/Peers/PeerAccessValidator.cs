@@ -82,6 +82,22 @@ public sealed class PeerAccessValidator
     /// <param name="reason">A human-readable reason when access is refused.</param>
     /// <returns>True when the caller is a permitted peer account.</returns>
     public bool IsAuthorizedPeer(ClaimsPrincipal? user, out string reason)
+        => IsAuthorizedPeer(user, null, out reason);
+
+    /// <summary>
+    /// Decides whether the current principal may read the shared libraries.
+    /// </summary>
+    /// <param name="user">The authenticated principal.</param>
+    /// <param name="configuration">Plugin configuration, used to verify the library grant.</param>
+    /// <param name="reason">A human-readable reason when access is refused.</param>
+    /// <returns>True when the caller is a permitted peer account.</returns>
+    /// <remarks>
+    /// When <paramref name="configuration"/> is supplied, the account's Jellyfin library grant is
+    /// verified against the libraries the plugin actually shares. Without it the check degrades to
+    /// the naming convention alone, which is a *label*, not a permission: any ordinary local user
+    /// called <c>peer-something</c> would otherwise read every shared byte.
+    /// </remarks>
+    public bool IsAuthorizedPeer(ClaimsPrincipal? user, PluginConfiguration? configuration, out string reason)
     {
         reason = string.Empty;
 
@@ -135,7 +151,97 @@ public sealed class PeerAccessValidator
             return false;
         }
 
+        // The naming convention alone is not a boundary. Verify the account was actually granted
+        // exactly the libraries this server shares: an account that can see more than we share
+        // would turn a per-library grant into a whole-server one.
+        if (configuration is not null
+            && !HasExactlyTheSharedLibraries(jellyfinUser, configuration, out var grantReason))
+        {
+            reason = grantReason;
+            return false;
+        }
+
         return true;
+    }
+
+    /// <summary>
+    /// Verifies a peer account's library grant matches what this server shares.
+    /// </summary>
+    /// <param name="user">The Jellyfin user.</param>
+    /// <param name="configuration">Plugin configuration.</param>
+    /// <param name="reason">Why the grant was rejected.</param>
+    /// <returns>True when the grant is an exact, non-empty match.</returns>
+    /// <remarks>
+    /// Jellyfin enforces <c>UserPolicy.EnabledFolders</c> server-side for its own endpoints, so
+    /// this is defence in depth for the plugin's routes: <c>/P2PShare/Manifest</c> builds its
+    /// answer from the plugin's own configuration and never consults the user's policy.
+    /// </remarks>
+    private static bool HasExactlyTheSharedLibraries(
+        Jellyfin.Database.Implementations.Entities.User user,
+        PluginConfiguration configuration,
+        out string reason)
+    {
+        var shared = configuration.Share.LibraryIds;
+
+        if (shared.Count == 0)
+        {
+            reason = "No library is shared, so no peer may read anything.";
+            return false;
+        }
+
+        // EnableAllFolders means the account can see every library on the server, which is wider
+        // than any per-library grant and therefore never an acceptable peer account.
+        if (user.HasPermission(PermissionKind.EnableAllFolders))
+        {
+            reason = "Peer accounts must not have access to all folders; grant only the shared libraries.";
+            return false;
+        }
+
+        var granted = GetEnabledFolders(user);
+        if (granted.Count == 0)
+        {
+            reason = "The account has not been granted any library.";
+            return false;
+        }
+
+        // Every library the account may see must be one we share. A peer account granted an
+        // extra, unshared library is a misconfiguration that would widen the disclosure surface.
+        var sharedSet = new HashSet<Guid>(shared);
+        foreach (var libraryId in granted)
+        {
+            if (!sharedSet.Contains(libraryId))
+            {
+                reason = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"The account can see library {libraryId}, which this server does not share.");
+                return false;
+            }
+        }
+
+        reason = string.Empty;
+        return true;
+    }
+
+    /// <summary>
+    /// Reads the collection folders a user is permitted to see.
+    /// </summary>
+    /// <param name="user">The Jellyfin user.</param>
+    /// <returns>The granted library ids, or an empty list.</returns>
+    /// <remarks>
+    /// Read through the preference API rather than the strongly-typed policy members because the
+    /// preference name is the stable contract across Jellyfin releases.
+    /// </remarks>
+    private static List<Guid> GetEnabledFolders(Jellyfin.Database.Implementations.Entities.User user)
+    {
+        try
+        {
+            return user.GetPreferenceValues<Guid>(PreferenceKind.EnabledFolders).ToList();
+        }
+        catch (Exception)
+        {
+            // An unreadable grant is not a verified grant.
+            return new List<Guid>();
+        }
     }
 
     /// <summary>

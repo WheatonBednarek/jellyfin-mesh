@@ -41,7 +41,7 @@ public class PeerBlobController : ControllerBase
 {
     private readonly ILibraryManager _libraryManager;
     private readonly PeerAccessValidator _validator;
-    private readonly PluginConfiguration _configuration;
+    private readonly PeerUploadLimiter _uploadLimiter;
     private readonly ILogger<PeerBlobController> _logger;
     private static readonly FileExtensionContentTypeProvider ContentTypes = new();
 
@@ -50,17 +50,29 @@ public class PeerBlobController : ControllerBase
     /// </summary>
     /// <param name="libraryManager">Library manager, to resolve the item to a real path.</param>
     /// <param name="validator">Peer authorization check.</param>
+    /// <param name="uploadLimiter">Enforces the concurrent-upload ceiling we advertise to peers.</param>
     /// <param name="logger">Logger.</param>
     public PeerBlobController(
         ILibraryManager libraryManager,
         PeerAccessValidator validator,
+        PeerUploadLimiter uploadLimiter,
         ILogger<PeerBlobController> logger)
     {
         _libraryManager = libraryManager;
         _validator = validator;
+        _uploadLimiter = uploadLimiter;
         _logger = logger;
-        _configuration = Plugin.Instance?.Configuration ?? new PluginConfiguration();
     }
+
+    /// <summary>
+    /// Gets the current plugin configuration.
+    /// </summary>
+    /// <remarks>
+    /// Read per request, never captured at construction: Jellyfin replaces the configuration
+    /// object on save (BasePluginOfT.cs:163-172), so a captured snapshot would keep serving
+    /// pre-save values — including which libraries are shared — until the server restarted.
+    /// </remarks>
+    private PluginConfiguration Configuration => Plugin.Instance?.Configuration ?? new PluginConfiguration();
 
     /// <summary>
     /// Serves a byte range of an item's original file.
@@ -76,12 +88,12 @@ public class PeerBlobController : ControllerBase
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<IActionResult> GetBlob(string itemId, CancellationToken cancellationToken)
     {
-        if (!_validator.IsAuthorizedPeer(User, out var reason))
+        if (!_validator.IsAuthorizedPeer(User, Configuration, out var reason))
         {
             return StatusCode(StatusCodes.Status403Forbidden, reason);
         }
 
-        if (!PeerAccessValidator.IsSharingEnabled(_configuration))
+        if (!PeerAccessValidator.IsSharingEnabled(Configuration))
         {
             return StatusCode(StatusCodes.Status403Forbidden, "Sharing is not enabled on this server.");
         }
@@ -117,6 +129,13 @@ public class PeerBlobController : ControllerBase
             contentType = "application/octet-stream";
         }
 
+        // Hold an upload slot for the whole response, not just this action. The action returns as
+        // soon as it hands ASP.NET a FileResult, so releasing here would let the ceiling be
+        // exceeded by any number of concurrent streams; registering the lease for disposal ties
+        // the slot to the response lifetime.
+        var lease = await _uploadLimiter.AcquireAsync(Configuration, cancellationToken).ConfigureAwait(false);
+        Response.RegisterForDispose(lease);
+
         // A real, complete file: PhysicalFileResult computes ranges against the on-disk length,
         // which is exactly correct here (HANDOFF §4.2 — the growing-file caveat applies to the
         // *cache proxy*, not to a finished source file).
@@ -145,7 +164,7 @@ public class PeerBlobController : ControllerBase
     /// </remarks>
     private bool IsInSharedLibrary(MediaBrowser.Controller.Entities.BaseItem item)
     {
-        var shared = _configuration.Share.LibraryIds;
+        var shared = Configuration.Share.LibraryIds;
         if (shared.Count == 0)
         {
             return false;
@@ -165,6 +184,12 @@ public class PeerBlobController : ControllerBase
         }
 
         // Fallback: compare against each library's own filesystem path.
+        //
+        // The comparison MUST be separator-aware. A bare StartsWith made the library
+        // "/media/bob/Movies" also contain "/media/bob/Movies2" and "/media/bob/Movies-Private",
+        // so a peer granted one library could read every sibling whose path merely shared a
+        // string prefix. Pairing the separator with a case-sensitivity decision that matches the
+        // host filesystem keeps this honest on both Linux and Windows.
         if (item.Path is { Length: > 0 } itemPath)
         {
             foreach (var libraryId in shared)
@@ -175,8 +200,7 @@ public class PeerBlobController : ControllerBase
                     continue;
                 }
 
-                var normalized = libraryPath.TrimEnd(System.IO.Path.DirectorySeparatorChar);
-                if (itemPath.StartsWith(normalized, StringComparison.Ordinal))
+                if (IsPathInside(itemPath, libraryPath))
                 {
                     return true;
                 }
@@ -190,5 +214,53 @@ public class PeerBlobController : ControllerBase
             string.Join(", ", shared));
 
         return false;
+    }
+
+    /// <summary>
+    /// Determines whether a file path lies inside a directory, without prefix confusion.
+    /// </summary>
+    /// <param name="itemPath">The candidate file path.</param>
+    /// <param name="libraryPath">The library root.</param>
+    /// <returns>True when the item is genuinely under the root.</returns>
+    /// <remarks>
+    /// Uses the platform's own comparison rules (case-insensitive on Windows, case-sensitive
+    /// elsewhere) and requires either an exact match or a directory-separator boundary, so
+    /// "Movies2" can never satisfy a grant of "Movies". Both paths are normalised first so a
+    /// trailing separator or a mixed-separator spelling cannot defeat the check.
+    /// </remarks>
+    private static bool IsPathInside(string itemPath, string libraryPath)
+    {
+        string normalizedRoot;
+        string normalizedItem;
+
+        try
+        {
+            normalizedRoot = System.IO.Path.GetFullPath(libraryPath)
+                .TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
+            normalizedItem = System.IO.Path.GetFullPath(itemPath);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or System.IO.PathTooLongException or System.IO.IOException)
+        {
+            // An unparseable path is not evidence of a grant.
+            return false;
+        }
+
+        if (normalizedRoot.Length == 0)
+        {
+            return false;
+        }
+
+        var comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        if (normalizedItem.Equals(normalizedRoot, comparison))
+        {
+            return true;
+        }
+
+        return normalizedItem.StartsWith(
+            normalizedRoot + System.IO.Path.DirectorySeparatorChar,
+            comparison);
     }
 }

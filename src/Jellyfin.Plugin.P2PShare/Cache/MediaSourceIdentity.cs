@@ -64,14 +64,37 @@ public static class MediaSourceIdentity
     /// </summary>
     /// <param name="identifier">Either the cache key itself or the derived media source id.</param>
     /// <param name="cacheKey">The resolved cache key when found.</param>
-    /// <returns>True when the parameter was the cache key directly.</returns>
+    /// <returns>True when the identifier was a usable cache key or a media source id.</returns>
     /// <remarks>
     /// The same route serves both forms because the client may send either, depending on whether
     /// it is using the value from PlaybackInfo (a Guid) or the stream path (the cache key).
+    /// <para>
+    /// A media source id is a one-way hash of the cache key, so it cannot be turned back into one
+    /// by arithmetic. This therefore reports whether the value has the SHAPE of each form; a
+    /// caller that needs the actual key must look the item up by the media source id instead.
+    /// The previous implementation ignored the Guid case entirely and echoed its input, so the
+    /// boolean was meaningless and an identifier was silently treated as a cache key.
+    /// </para>
     /// </remarks>
     public static bool TryGetCacheKey(string identifier, out string cacheKey)
     {
-        cacheKey = identifier ?? string.Empty;
-        return !string.IsNullOrEmpty(cacheKey);
+        cacheKey = string.Empty;
+
+        if (string.IsNullOrWhiteSpace(identifier))
+        {
+            return false;
+        }
+
+        // The documented cache-key form: 64 hex characters.
+        if (CacheStore.IsWellFormedCacheKey(identifier))
+        {
+            cacheKey = identifier;
+            return true;
+        }
+
+        // A derived media source id: a Guid in either the dashed or the 32-character "N" form.
+        // It is not reversible, so no cache key can be produced — the caller must resolve it
+        // against the catalogue by the media source id.
+        return Guid.TryParse(identifier, out _);
     }
 }

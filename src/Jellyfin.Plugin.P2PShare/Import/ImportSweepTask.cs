@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.P2PShare.Configuration;
+using Jellyfin.Plugin.P2PShare.Storage;
 using MediaBrowser.Model.Tasks;
+using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.P2PShare.Import;
 
@@ -17,14 +19,18 @@ namespace Jellyfin.Plugin.P2PShare.Import;
 public class ImportSweepTask : IScheduledTask
 {
     private readonly ImportService _importService;
+    private readonly ILogger<ImportSweepTask> _logger;
+    private readonly SingleRunGuard _runGuard = new();
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ImportSweepTask"/> class.
     /// </summary>
     /// <param name="importService">Import service.</param>
-    public ImportSweepTask(ImportService importService)
+    /// <param name="logger">Logger.</param>
+    public ImportSweepTask(ImportService importService, ILogger<ImportSweepTask> logger)
     {
         _importService = importService;
+        _logger = logger;
     }
 
     /// <inheritdoc />
@@ -52,8 +58,21 @@ public class ImportSweepTask : IScheduledTask
             return;
         }
 
-        await _importService.SweepAsync(configuration, cancellationToken).ConfigureAwait(false);
-        progress?.Report(100);
+        // An overlapping sweep is not benign: two runs both read imported = 0 for the same row and
+        // both import it, and the loser can publish a partially written file. Skip rather than
+        // queue, and say so, because silence here looks like a task that did nothing.
+        if (!_runGuard.TryEnter(out var scope))
+        {
+            _logger.LogInformation("An import sweep is already running; skipping this invocation");
+            progress?.Report(100);
+            return;
+        }
+
+        using (scope)
+        {
+            await _importService.SweepAsync(configuration, cancellationToken).ConfigureAwait(false);
+            progress?.Report(100);
+        }
     }
 
     /// <inheritdoc />

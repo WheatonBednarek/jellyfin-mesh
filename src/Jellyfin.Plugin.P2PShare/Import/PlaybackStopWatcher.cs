@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Concurrent;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.P2PShare.Configuration;
@@ -30,6 +32,10 @@ public class PlaybackStopWatcher : IHostedService, IDisposable
     private readonly ImportService _importService;
     private readonly ILogger<PlaybackStopWatcher> _logger;
 
+    // Scheduled post-playback import checks, keyed by cache key so repeats coalesce.
+    private readonly ConcurrentDictionary<string, Task> _pending = new(StringComparer.Ordinal);
+
+    private CancellationTokenSource? _shutdown;
     private bool _disposed;
 
     /// <summary>
@@ -51,16 +57,42 @@ public class PlaybackStopWatcher : IHostedService, IDisposable
     /// <inheritdoc />
     public Task StartAsync(CancellationToken cancellationToken)
     {
+        _shutdown = new CancellationTokenSource();
         _sessionManager.PlaybackStopped += OnPlaybackStopped;
         _logger.LogDebug("P2P Share playback watcher started");
         return Task.CompletedTask;
     }
 
     /// <inheritdoc />
-    public Task StopAsync(CancellationToken cancellationToken)
+    public async Task StopAsync(CancellationToken cancellationToken)
     {
         _sessionManager.PlaybackStopped -= OnPlaybackStopped;
-        return Task.CompletedTask;
+
+        // Cancel the delayed imports still waiting out their grace period, then wait briefly for
+        // them to observe it. Without this, a restart left tasks sleeping for the full grace
+        // period and then running against a container that was already being torn down.
+        var shutdown = Interlocked.Exchange(ref _shutdown, null);
+        if (shutdown is not null)
+        {
+            await shutdown.CancelAsync().ConfigureAwait(false);
+
+            var pending = _pending.Values.ToArray();
+            if (pending.Length > 0)
+            {
+                try
+                {
+                    await Task.WhenAll(pending)
+                        .WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or TimeoutException)
+                {
+                    // Shutting down anyway; the sweep is the backstop.
+                }
+            }
+
+            shutdown.Dispose();
+        }
     }
 
     private void OnPlaybackStopped(object? sender, PlaybackStopEventArgs e)
@@ -97,25 +129,47 @@ public class PlaybackStopWatcher : IHostedService, IDisposable
 
             // Fire and forget on a background task: the download may still be finishing, and we
             // must not block the session's event dispatch.
-            _ = Task.Run(
+            //
+            // The tasks are tracked and cancellable rather than truly detached. Previously nothing
+            // held them, nothing cancelled the two-minute grace delay on shutdown, and every
+            // repeated stop for the same item started another one — so N stops meant N sleeping
+            // tasks, each still firing after the host began tearing down.
+            var token = _shutdown?.Token ?? CancellationToken.None;
+
+            var task = Task.Run(
                 async () =>
                 {
                     try
                     {
                         if (grace > TimeSpan.Zero)
                         {
-                            await Task.Delay(grace).ConfigureAwait(false);
+                            await Task.Delay(grace, token).ConfigureAwait(false);
                         }
 
-                        await _importService.TryImportAsync(configuration, cacheKey, CancellationToken.None)
+                        await _importService.TryImportAsync(configuration, cacheKey, token)
                             .ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // Shutting down: the nightly sweep will pick this up.
                     }
                     catch (Exception ex)
                     {
-                        _logger.LogDebug(ex, "Post-playback import check failed for {Key}", cacheKey);
+                        _logger.LogWarning(ex, "Post-playback import check failed for {Key}", cacheKey);
+                    }
+                    finally
+                    {
+                        _pending.TryRemove(cacheKey, out _);
                     }
                 },
                 CancellationToken.None);
+
+            // One pending import per key: a user stopping and restarting the same item repeatedly
+            // must not stack up duplicate work.
+            if (_pending.TryAdd(cacheKey, task))
+            {
+                _ = task;
+            }
         }
         catch (Exception ex)
         {

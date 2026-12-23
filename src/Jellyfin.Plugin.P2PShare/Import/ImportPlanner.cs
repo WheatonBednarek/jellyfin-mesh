@@ -123,6 +123,17 @@ public sealed class ImportPlanner
         plan.DestinationFolder = folder;
         plan.DestinationPath = Path.Combine(folder, fileName);
 
+        // Defence in depth. Every component above is sanitised, but this asserts the COMPOSED
+        // result is genuinely inside the import root rather than trusting that each step stayed
+        // well behaved. A peer-influenced path escaping the library is the worst outcome this
+        // component can produce, so it is verified here rather than assumed.
+        if (!IsInside(plan.DestinationPath, importRoot))
+        {
+            plan.BlockingReason = "The generated path would fall outside the import folder.";
+            plan.DestinationPath = string.Empty;
+            return plan;
+        }
+
         // A name that is absurdly long will fail on most filesystems.
         if (plan.DestinationPath.Length > 240)
         {
@@ -130,6 +141,41 @@ public sealed class ImportPlanner
         }
 
         return plan;
+    }
+
+    /// <summary>
+    /// Determines whether a path lies inside a directory, without prefix confusion.
+    /// </summary>
+    /// <param name="candidate">The candidate path.</param>
+    /// <param name="root">The containing directory.</param>
+    /// <returns>True when the candidate is the root or genuinely beneath it.</returns>
+    private static bool IsInside(string candidate, string root)
+    {
+        try
+        {
+            var normalizedRoot = Path.GetFullPath(root)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var normalizedCandidate = Path.GetFullPath(candidate);
+
+            if (normalizedRoot.Length == 0)
+            {
+                return false;
+            }
+
+            var comparison = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+
+            return normalizedCandidate.Equals(normalizedRoot, comparison)
+                || normalizedCandidate.StartsWith(
+                    normalizedRoot + Path.DirectorySeparatorChar,
+                    comparison);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException or IOException)
+        {
+            // An unparseable path is not a safe path.
+            return false;
+        }
     }
 
     /// <summary>
@@ -184,6 +230,28 @@ public sealed class ImportPlanner
         return result.Length > 120 ? result[..120].TrimEnd('.', ' ') : result;
     }
 
+    /// <summary>
+    /// Containers this plugin will create files for.
+    /// </summary>
+    /// <remarks>
+    /// An ALLOWLIST, not a passthrough. The container string comes from the peer's manifest, and
+    /// the previous implementation merely lowercased it: a peer advertising
+    /// <c>container = "mkv/../../../../tmp/pwned"</c> produced the extension
+    /// <c>.mkv/../../../../tmp/pwned</c>, which <see cref="Path.Combine(string, string)"/> resolves
+    /// to a path OUTSIDE the import folder. <c>Sanitize</c> already strips separators from the
+    /// item NAME, so the extension was the one remaining peer-controlled path segment.
+    /// </remarks>
+    private static readonly HashSet<string> AllowedContainers = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "mkv", "mp4", "m4v", "avi", "mov", "ts", "m2ts", "webm", "wmv", "flv", "mpg", "mpeg",
+        "mp3", "flac", "m4a", "aac", "ogg", "opus", "wav", "wma"
+    };
+
+    /// <summary>
+    /// Maps a peer-advertised container to a safe file extension.
+    /// </summary>
+    /// <param name="container">The container string from the manifest.</param>
+    /// <returns>A dot-prefixed extension from the allowlist, or <c>.mkv</c>.</returns>
     private static string NormalizeExtension(string? container)
     {
         if (string.IsNullOrWhiteSpace(container))
@@ -191,7 +259,11 @@ public sealed class ImportPlanner
             return ".mkv";
         }
 
-        var normalized = container.TrimStart('.').ToLowerInvariant();
-        return "." + normalized;
+        var normalized = container.Trim().TrimStart('.').ToLowerInvariant();
+
+        // Anything not on the list falls back to the default rather than being trusted. Untrusted
+        // input must never become a path segment, and the default is also the safe content type
+        // for Jellyfin to assume.
+        return AllowedContainers.Contains(normalized) ? "." + normalized : ".mkv";
     }
 }

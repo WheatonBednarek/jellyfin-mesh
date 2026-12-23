@@ -4,7 +4,9 @@ using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.P2PShare.Configuration;
 using Jellyfin.Plugin.P2PShare.Manifest;
+using Jellyfin.Plugin.P2PShare.Storage;
 using MediaBrowser.Model.Tasks;
+using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.P2PShare.Manifest;
 
@@ -18,14 +20,18 @@ namespace Jellyfin.Plugin.P2PShare.Manifest;
 public class ManifestSyncTask : IScheduledTask
 {
     private readonly ManifestService _manifestService;
+    private readonly ILogger<ManifestSyncTask> _logger;
+    private readonly SingleRunGuard _runGuard = new();
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ManifestSyncTask"/> class.
     /// </summary>
     /// <param name="manifestService">Manifest service.</param>
-    public ManifestSyncTask(ManifestService manifestService)
+    /// <param name="logger">Logger.</param>
+    public ManifestSyncTask(ManifestService manifestService, ILogger<ManifestSyncTask> logger)
     {
         _manifestService = manifestService;
+        _logger = logger;
     }
 
     /// <inheritdoc />
@@ -46,7 +52,20 @@ public class ManifestSyncTask : IScheduledTask
     public async Task ExecuteAsync(IProgress<double> progress, CancellationToken cancellationToken)
     {
         var configuration = Plugin.Instance?.Configuration ?? new PluginConfiguration();
-        await _manifestService.SyncAllAsync(configuration, progress, cancellationToken).ConfigureAwait(false);
+
+        // Overlapping syncs write the same peer's catalogue rows from two transactions, and the
+        // startup trigger fires close enough to a manual "Run" for this to happen in practice.
+        if (!_runGuard.TryEnter(out var scope))
+        {
+            _logger.LogInformation("A manifest sync is already running; skipping this invocation");
+            progress?.Report(100);
+            return;
+        }
+
+        using (scope)
+        {
+            await _manifestService.SyncAllAsync(configuration, progress, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     /// <inheritdoc />

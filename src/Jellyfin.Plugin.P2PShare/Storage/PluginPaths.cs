@@ -30,6 +30,12 @@ public sealed class PluginPaths
         // peers.json is the only place secrets are stored (HANDOFF §9).
         ConfigFilePath = Path.Combine(DataFolder, "peers.json");
         DatabasePath = Path.Combine(DataFolder, "state.db");
+
+        // Lock down the data folder on creation. The comment above promised that peer passwords
+        // are not world-readable, but RestrictToOwner had no caller at all, so the hardening was
+        // never applied. Doing it here covers the directory that holds both peers.json and
+        // state.db, at the moment it is created.
+        RestrictDirectoryToOwner(DataFolder);
     }
 
     /// <summary>
@@ -74,6 +80,33 @@ public sealed class PluginPaths
         catch (Exception)
         {
             // Best effort: an exotic filesystem must not stop the plugin from working.
+        }
+    }
+
+    /// <summary>
+    /// Restricts a directory's permissions to the owner where the platform supports it.
+    /// </summary>
+    /// <param name="path">The directory to restrict.</param>
+    /// <remarks>
+    /// Owner-only traversal and write: another local account must not be able to read the peer
+    /// credentials, nor replace the file with one of its own.
+    /// </remarks>
+    public static void RestrictDirectoryToOwner(string path)
+    {
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        {
+            return;
+        }
+
+        try
+        {
+            File.SetUnixFileMode(
+                path,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+        catch (Exception)
+        {
+            // Best effort, exactly as RestrictToOwner above.
         }
     }
 }

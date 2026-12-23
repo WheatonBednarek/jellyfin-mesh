@@ -35,11 +35,22 @@ public sealed class StreamCoordinator
 {
     private static long _fetchCalls;
     private static long _fetchBytes;
+    private static long _readAheadFailures;
 
     /// <summary>
     /// Diagnostic counters, exposed so a runtime test can assert request efficiency.
     /// </summary>
     public static (long Calls, long Bytes) FetchStats => (Interlocked.Read(ref _fetchCalls), Interlocked.Read(ref _fetchBytes));
+
+    /// <summary>
+    /// Gets the number of background read-ahead attempts that failed.
+    /// </summary>
+    /// <remarks>
+    /// Surfaced alongside <see cref="FetchStats"/> so a quietly failing prefetch — the usual
+    /// cause of a player that stalls a few seconds into playback — is visible to an operator
+    /// instead of only appearing in a debug-level log line.
+    /// </remarks>
+    public static long ReadAheadFailures => Interlocked.Read(ref _readAheadFailures);
 
     /// <summary>
     /// Bytes fetched beyond the requested interval to reduce round trips during linear playback.
@@ -139,6 +150,7 @@ public sealed class StreamCoordinator
         }
 
         var effectiveLength = length ?? (total > 0 ? total - offset : -1);
+        var requiredEnd = offset;
 
         // Make sure the interval we are about to hand out is actually on disk. This blocks
         // until it is, which is what makes a seek into undownloaded territory work.
@@ -150,13 +162,21 @@ public sealed class StreamCoordinator
             // arrives delays the first byte, and a player that receives nothing spins. An open
             // ended request ("bytes=N-") is the one case with no explicit end, so it blocks on
             // a modest amount and lets the background prefetch continue from there.
-            var requiredEnd = effectiveLength > 0
+            requiredEnd = effectiveLength > 0
                 ? offset + effectiveLength
                 : offset + InitialChunkBytes;
 
             if (total > 0)
             {
                 requiredEnd = Math.Min(requiredEnd, total);
+            }
+
+            // Guard the arithmetic before it reaches the peer. A client may send an absurd
+            // offset (e.g. bytes=9223372036854775807-) and, when the item's size is unknown,
+            // offset + InitialChunkBytes overflows into a negative range request.
+            if (requiredEnd < offset)
+            {
+                requiredEnd = total > 0 ? total : offset;
             }
 
             await handle.EnsureExtentAsync(
@@ -166,13 +186,20 @@ public sealed class StreamCoordinator
 
             // Then extend further in the BACKGROUND, so linear playback stays ahead without
             // making the current request wait for bytes it does not need yet.
-            QueueReadAhead(configuration, peer, item, handle, requiredEnd, total);
+            QueueReadAhead(configuration, peer, item, handle, requiredEnd, total, cancellationToken);
 
             // Record progress so the entry exists in the database. Without this the cache file
             // grows on disk with no row describing it: completeness is never detected, promotion
             // never runs, eviction cannot see it, and a restart forgets it entirely.
             // Verified at runtime: a full 2.7 GB .part file with an empty cache_entry table.
             await PersistProgressAsync(configuration, handle, item).ConfigureAwait(false);
+
+            // Record the play for LRU ordering. TouchAsync had no caller at all, so
+            // last_played_at stayed NULL for every row and eviction — which orders by
+            // COALESCE(last_played_at, verified_at) — silently degraded to "oldest download
+            // first". A film watched five minutes ago was evicted before one downloaded last
+            // week and never opened, which is the opposite of the documented policy.
+            await TouchAsync(handle.CacheKey).ConfigureAwait(false);
 
             // If that fill completed the file, verify and promote it now. Doing it here — rather
             // than only in the nightly sweep — means a watched item becomes a normal cache entry
@@ -183,8 +210,21 @@ public sealed class StreamCoordinator
         var stream = await handle.OpenReadAsync(cancellationToken).ConfigureAwait(false);
         stream.Seek(offset, SeekOrigin.Begin);
 
+        // What is actually guaranteed to be readable from the extent, as an exclusive end
+        // offset. The caller MUST clamp its headers to this: the cache file grows ahead of any
+        // one response, and Content-Length may never promise bytes that are not on disk yet.
+        //
+        // Verified against the handle's own extent rather than trusting the request: a peer that
+        // died part-way through a fill leaves the extent short of requiredEnd, and the response
+        // must describe what is really there.
+        var residentEnd = Math.Max(offset, Math.Min(requiredEnd, handle.TrackedExtent));
+        if (total > 0)
+        {
+            residentEnd = Math.Min(residentEnd, total);
+        }
+
         // Release the reader registration when the response finishes with this stream.
-        return new RangeStream(stream, handle, effectiveLength, total);
+        return new RangeStream(stream, handle, effectiveLength, total, residentEnd: residentEnd);
     }
 
     /// <summary>
@@ -229,6 +269,27 @@ public sealed class StreamCoordinator
         {
             // Never fail playback because bookkeeping could not be written.
             _logger.LogWarning(ex, "Could not record cache progress for {Key}", handle.CacheKey);
+        }
+    }
+
+    /// <summary>
+    /// Records that a cache entry was just played, for LRU eviction ordering.
+    /// </summary>
+    /// <param name="cacheKey">The cache key.</param>
+    /// <returns>A task.</returns>
+    /// <remarks>
+    /// Best-effort: failing to record a play must never fail playback, and the entry simply keeps
+    /// its previous position in the eviction order.
+    /// </remarks>
+    private async Task TouchAsync(string cacheKey)
+    {
+        try
+        {
+            await _cacheStore.TouchAsync(cacheKey).ConfigureAwait(false);
+        }
+        catch (Microsoft.Data.Sqlite.SqliteException ex)
+        {
+            _logger.LogDebug(ex, "Could not record the last-played time for {Key}", cacheKey);
         }
     }
 
@@ -328,8 +389,18 @@ public sealed class StreamCoordinator
         ManifestItem item,
         CacheEntryHandle handle,
         long from,
-        long total)
+        long total,
+        CancellationToken requestCancellationToken)
     {
+        // A request that is already cancelled (the player disconnected while we were filling the
+        // foreground extent) must not seed a brand-new background download. Without this, every
+        // aborted seek left a full read-ahead window being pulled from the peer for a file nobody
+        // was watching, and the running fill blocked eviction for that key.
+        if (requestCancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+
         if (total > 0 && from >= total)
         {
             return;
@@ -338,6 +409,10 @@ public sealed class StreamCoordinator
         var target = total > 0
             ? Math.Min(from + ReadAheadBytes, total)
             : from + ReadAheadBytes;
+
+        // Tie the background fill to the request that spawned it. When the client goes away the
+        // token fires and the read-ahead stops instead of continuing to consume peer bandwidth.
+        var readAheadCts = CancellationTokenSource.CreateLinkedTokenSource(requestCancellationToken);
 
         _ = Task.Run(
             async () =>
@@ -354,7 +429,7 @@ public sealed class StreamCoordinator
                             f,
                             (int)Math.Min(want, int.MaxValue),
                             ct),
-                        CancellationToken.None).ConfigureAwait(false);
+                        readAheadCts.Token).ConfigureAwait(false);
 
                     // Finalize HERE as well as on the foreground path.
                     //
@@ -364,11 +439,24 @@ public sealed class StreamCoordinator
                     // the file sits complete on disk but still named .part, never promoted and
                     // never imported — which is exactly what was observed, with three fully
                     // downloaded films stuck as .part files.
-                    await TryFinalizeAsync(handle, item, CancellationToken.None).ConfigureAwait(false);
+                    await TryFinalizeAsync(handle, item, readAheadCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    // The client disconnected, so the read-ahead is simply no longer wanted.
+                    _logger.LogDebug("Background read-ahead cancelled for {Key}", handle.CacheKey);
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogDebug(ex, "Background read-ahead stopped for {Key} at {Offset}", handle.CacheKey, from);
+                    // Warning, not Debug: a persistently failing read-ahead is the difference
+                    // between smooth playback and a stalling player, and Debug is invisible in
+                    // a default Jellyfin log. Surface it so an operator can see it.
+                    Interlocked.Increment(ref _readAheadFailures);
+                    _logger.LogWarning(ex, "Background read-ahead stopped for {Key} at {Offset}", handle.CacheKey, from);
+                }
+                finally
+                {
+                    readAheadCts.Dispose();
                 }
             },
             CancellationToken.None);
@@ -517,10 +605,11 @@ public sealed class StreamCoordinator
 /// <summary>
 /// A stream over a byte range of a cache entry, plus the lengths needed for correct headers.
 /// </summary>
-public sealed class RangeStream : IAsyncDisposable
+public sealed class RangeStream : IAsyncDisposable, IDisposable
 {
     private readonly CacheEntryHandle _handle;
     private readonly bool _ownsHandle;
+    private int _disposed;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="RangeStream"/> class.
@@ -529,13 +618,23 @@ public sealed class RangeStream : IAsyncDisposable
     /// <param name="handle">The cache entry handle to release on disposal.</param>
     /// <param name="length">Exposed length, or -1 for "to end".</param>
     /// <param name="totalBytes">Total file size, or -1 when unknown.</param>
+    /// <param name="residentEnd">
+    /// Exclusive end offset that is genuinely present on disk. Headers must be clamped to this.
+    /// </param>
     /// <param name="ownsHandle">Whether disposing also disposes the handle.</param>
-    public RangeStream(Stream stream, CacheEntryHandle handle, long length, long totalBytes, bool ownsHandle = false)
+    public RangeStream(
+        Stream stream,
+        CacheEntryHandle handle,
+        long length,
+        long totalBytes,
+        long residentEnd,
+        bool ownsHandle = false)
     {
         Stream = stream;
         _handle = handle;
         Length = length;
         TotalBytes = totalBytes;
+        ResidentEnd = residentEnd;
         _ownsHandle = ownsHandle;
     }
 
@@ -554,9 +653,27 @@ public sealed class RangeStream : IAsyncDisposable
     /// </summary>
     public long TotalBytes { get; }
 
+    /// <summary>
+    /// Gets the exclusive end offset that is actually resident on disk.
+    /// </summary>
+    /// <remarks>
+    /// The cache file grows while a response is being served, so "the file is N bytes long" is
+    /// not a promise any single response may make. A caller building <c>Content-Length</c> or
+    /// <c>Content-Range</c> must clamp to this value, or it advertises bytes the stream cannot
+    /// produce — which HTTP/2 answers with RST_STREAM rather than a short body.
+    /// </remarks>
+    public long ResidentEnd { get; }
+
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
+        // Idempotent: ASP.NET may dispose the wrapper through more than one path, and releasing
+        // the reader twice would drive the count negative and re-enable eviction of a live file.
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
         await Stream.DisposeAsync().ConfigureAwait(false);
 
         if (_handle is not null)
@@ -566,6 +683,29 @@ public sealed class RangeStream : IAsyncDisposable
             {
                 await _handle.DisposeAsync().ConfigureAwait(false);
             }
+        }
+    }
+
+    /// <summary>
+    /// Synchronously disposes the range.
+    /// </summary>
+    /// <remarks>
+    /// ASP.NET's <c>RegisterForDispose</c> takes <see cref="IDisposable"/>, and the synchronous
+    /// path must release the reader registration just as reliably as the asynchronous one — that
+    /// registration is what stops the evictor deleting a file a client is mid-read of.
+    /// </remarks>
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        Stream.Dispose();
+
+        if (_handle is not null)
+        {
+            _handle.ReleaseReader();
         }
     }
 }

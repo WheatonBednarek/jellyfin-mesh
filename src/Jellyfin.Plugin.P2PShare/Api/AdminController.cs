@@ -76,7 +76,12 @@ public class AdminController : ControllerBase
     public ActionResult<object> GetFetchStats()
     {
         var (calls, bytes) = StreamCoordinator.FetchStats;
-        return Ok(new { FetchCalls = calls, BytesFetched = bytes });
+        return Ok(new
+        {
+            FetchCalls = calls,
+            BytesFetched = bytes,
+            ReadAheadFailures = StreamCoordinator.ReadAheadFailures
+        });
     }
 
     /// <summary>
@@ -125,7 +130,7 @@ public class AdminController : ControllerBase
             try
             {
                 var ok = await _manifestService.SyncPeerAsync(peer, cancellationToken).ConfigureAwait(false);
-                var count = ok ? _manifestCache.GetItemsForPeer(ResolvePeerId(peer)).Count : 0;
+                var count = ok ? _manifestCache.GetItemsForPeer(peer.ResolvePeerId()).Count : 0;
 
                 results.Add(new PeerSyncResult
                 {
@@ -148,7 +153,11 @@ public class AdminController : ControllerBase
                     Name = name,
                     Success = false,
                     ItemCount = 0,
-                    Message = ex.Message
+
+                    // A classified message, never ex.Message: raw exception text from the HTTP
+                    // stack carries absolute filesystem paths, internal hostnames and ports into
+                    // an API response. The detail stays in the log for the operator.
+                    Message = "Sync failed. See the server log for details."
                 });
             }
         }
@@ -169,7 +178,7 @@ public class AdminController : ControllerBase
 
         foreach (var peer in configuration.Peers)
         {
-            var id = ResolvePeerId(peer);
+            var id = peer.ResolvePeerId();
             var items = _manifestCache.GetItemsForPeer(id);
 
             rows.Add(new PeerStatusResponse
@@ -330,9 +339,6 @@ public class AdminController : ControllerBase
 
         return record.PartPath is { Length: > 0 } part && System.IO.File.Exists(part) ? part : null;
     }
-
-    private static string ResolvePeerId(PeerConfig peer)
-        => string.IsNullOrWhiteSpace(peer.ServerId) ? peer.BaseUrl : peer.ServerId;
 }
 
 /// <summary>Status summary for the configuration page.</summary>

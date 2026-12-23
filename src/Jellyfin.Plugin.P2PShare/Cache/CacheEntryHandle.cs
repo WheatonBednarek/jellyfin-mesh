@@ -32,7 +32,6 @@ public sealed class CacheEntryHandle : IAsyncDisposable
     // A single writer task at a time. Extra requests for the same interval await it rather
     // than issuing duplicate upstream fetches.
     private Task? _inFlightFill;
-    private long _inFlightTo;
 
     // Readers currently holding the file open. Eviction must not run while this is non-zero.
     private int _activeReaders;
@@ -43,6 +42,25 @@ public sealed class CacheEntryHandle : IAsyncDisposable
     private long _extent;
 
     private FileStream? _file;
+    private int _disposed;
+
+    /// <summary>
+    /// Path the file currently lives at, which changes when the entry is promoted.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Promotion RENAMES <c>&lt;key&gt;.part</c> to <c>&lt;key&gt;</c> once the hash verifies.
+    /// The handle outlives that rename — it is cached for the process lifetime — so a handle that
+    /// only ever remembered the <c>.part</c> name would try to open a file that no longer exists.
+    /// </para>
+    /// <para>
+    /// Observed exactly that: playback of a fully downloaded, verified, imported film failed with
+    /// <c>FileNotFoundException ... .part</c> inside <see cref="OpenReadAsync"/>, because the
+    /// promotion had renamed the file moments earlier on the same request. The bytes were present
+    /// and correct; only the name the reader used was stale.
+    /// </para>
+    /// </remarks>
+    private string _currentPath;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="CacheEntryHandle"/> class.
@@ -53,6 +71,7 @@ public sealed class CacheEntryHandle : IAsyncDisposable
     {
         CacheKey = cacheKey;
         PartPath = partPath;
+        _currentPath = partPath;
 
         // Resume: if a .part file is already present, its length IS the contiguous extent
         // (HANDOFF §6.2), so seed the tracked extent from it rather than assuming zero.
@@ -81,6 +100,57 @@ public sealed class CacheEntryHandle : IAsyncDisposable
     public string PartPath { get; }
 
     /// <summary>
+    /// Gets the path the file currently occupies, following promotion.
+    /// </summary>
+    /// <remarks>
+    /// This is what readers must open. It equals <see cref="PartPath"/> until the entry is
+    /// promoted, then becomes the final name.
+    /// </remarks>
+    public string CurrentPath => Volatile.Read(ref _currentPath);
+
+    /// <summary>
+    /// Records that the file was renamed on completion.
+    /// </summary>
+    /// <param name="finalPath">The promoted path.</param>
+    /// <remarks>
+    /// Called by the verifier as part of promotion. Without it the handle keeps pointing at the
+    /// vanished <c>.part</c> name and every subsequent read of a completed entry throws.
+    /// </remarks>
+    public void SetCurrentPath(string finalPath)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(finalPath);
+
+        var previous = Volatile.Read(ref _currentPath);
+        if (string.Equals(previous, finalPath, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        Volatile.Write(ref _currentPath, finalPath);
+
+        // The writer stream, if it was ever opened, still refers to the OLD name. Close it so a
+        // later append reopens at the promoted path rather than writing to a file that no longer
+        // exists. The data is already on disk and verified, so nothing is lost by dropping it.
+        try
+        {
+            _gate.Wait();
+            try
+            {
+                _file?.Dispose();
+                _file = null;
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+        catch (ObjectDisposedException)
+        {
+            // Already torn down; nothing to reopen.
+        }
+    }
+
+    /// <summary>
     /// Gets the number of bytes known to be present and contiguous from offset zero.
     /// </summary>
     /// <remarks>
@@ -94,7 +164,7 @@ public sealed class CacheEntryHandle : IAsyncDisposable
         {
             try
             {
-                var info = new FileInfo(PartPath);
+                var info = new FileInfo(CurrentPath);
                 return info.Exists ? info.Length : 0;
             }
             catch (IOException)
@@ -153,10 +223,61 @@ public sealed class CacheEntryHandle : IAsyncDisposable
     public bool IsFillInProgress => _inFlightFill is { IsCompleted: false };
 
     /// <summary>
+    /// Gets a value indicating whether this handle can be retired.
+    /// </summary>
+    /// <remarks>
+    /// The store uses this to prune its per-key dictionaries. A handle is only safe to dispose
+    /// once nothing is reading it and no fill is writing it, and its writer stream must be closed
+    /// or a long-lived server leaks one file descriptor per distinct cache key it has ever served.
+    /// </remarks>
+    public bool IsIdle => ActiveReaders <= 0 && !IsFillInProgress && Volatile.Read(ref _disposed) == 0;
+
+    /// <summary>
     /// Records the total size advertised by the peer.
     /// </summary>
     /// <param name="totalBytes">Total length, or -1 when unknown.</param>
-    public void SetTotalBytes(long totalBytes) => TotalBytes = totalBytes;
+    /// <remarks>
+    /// Also rejects a part file that is longer than the advertised total. That means a torn or
+    /// mismatched download — resuming would append new bytes onto the end of bytes of unknown
+    /// provenance and produce a corrupt file that still plays for a while, so the extent is reset
+    /// to force a clean re-download from zero.
+    /// </remarks>
+    public void SetTotalBytes(long totalBytes)
+    {
+        TotalBytes = totalBytes;
+
+        if (totalBytes <= 0)
+        {
+            return;
+        }
+
+        var onDisk = BytesPresent;
+        if (onDisk > totalBytes && Volatile.Read(ref _extent) > 0)
+        {
+            // Reset the tracked extent; the stale bytes are truncated on the next append, which
+            // starts again at offset zero.
+            Volatile.Write(ref _extent, 0);
+            TruncateToZero();
+        }
+    }
+
+    /// <summary>
+    /// Empties the part file, discarding a mismatched download.
+    /// </summary>
+    private void TruncateToZero()
+    {
+        try
+        {
+            var file = GetOrCreateWriter();
+            file.SetLength(0);
+            file.Flush();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // If the truncate fails the extent stays at zero and the next append overwrites from
+            // the start, which is still correct for the contiguous-extent invariant.
+        }
+    }
 
     /// <summary>
     /// Gets the writer stream, creating it on first use.
@@ -181,14 +302,14 @@ public sealed class CacheEntryHandle : IAsyncDisposable
         // FileNotFoundException from deep inside the download path, which surfaces to the user as
         // "the peer could not supply this item" and looks like a peer fault. Creating it at the
         // point of use makes the writer self-sufficient.
-        var directory = Path.GetDirectoryName(PartPath);
+        var directory = Path.GetDirectoryName(CurrentPath);
         if (!string.IsNullOrEmpty(directory))
         {
             Directory.CreateDirectory(directory);
         }
 
         _file = new FileStream(
-            PartPath,
+            CurrentPath,
             FileMode.OpenOrCreate,
             FileAccess.ReadWrite,
             FileShare.ReadWrite | FileShare.Delete,
@@ -206,9 +327,15 @@ public sealed class CacheEntryHandle : IAsyncDisposable
     public async Task<FileStream> OpenReadAsync(CancellationToken cancellationToken)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        string pathToOpen;
         try
         {
             GetOrCreateWriter();
+
+            // Capture the path under the gate. Promotion renames the file, and the read below
+            // must use the name that exists NOW: reading a promoted entry through the stale .part
+            // name threw FileNotFoundException for content that was complete and verified.
+            pathToOpen = CurrentPath;
             Interlocked.Increment(ref _activeReaders);
         }
         finally
@@ -219,7 +346,7 @@ public sealed class CacheEntryHandle : IAsyncDisposable
         // A separate handle per reader keeps each reader's Position independent; the shared
         // FileStream above is only used by the writer.
         return new FileStream(
-            PartPath,
+            pathToOpen,
             FileMode.Open,
             FileAccess.Read,
             FileShare.ReadWrite | FileShare.Delete,
@@ -281,7 +408,6 @@ public sealed class CacheEntryHandle : IAsyncDisposable
                 else
                 {
                     var from = TrackedExtent;
-                    _inFlightTo = requiredEnd;
                     _inFlightFill = FillAsync(from, requiredEnd, fetch, cancellationToken);
                     fill = _inFlightFill;
                 }
@@ -466,6 +592,18 @@ public sealed class CacheEntryHandle : IAsyncDisposable
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
+        // Idempotent, and it does NOT dispose the semaphores.
+        //
+        // Disposing a SemaphoreSlim that another thread may be waiting on either throws
+        // ObjectDisposedException in that waiter or lets a later Release() hit a disposed object.
+        // A second DisposeAsync would also re-enter WaitAsync on a disposed semaphore. Marking a
+        // flag and letting the GC collect the primitives is both simpler and safer; the resources
+        // that genuinely need releasing here is the file handle.
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
         await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
@@ -478,8 +616,6 @@ public sealed class CacheEntryHandle : IAsyncDisposable
         finally
         {
             _gate.Release();
-            _gate.Dispose();
-            _writeGate.Dispose();
         }
     }
 }

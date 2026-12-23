@@ -32,7 +32,6 @@ public class PeerShareController : ControllerBase
 {
     private readonly ShareService _shareService;
     private readonly PeerAccessValidator _validator;
-    private readonly PluginConfiguration _configuration;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="PeerShareController"/> class.
@@ -43,8 +42,17 @@ public class PeerShareController : ControllerBase
     {
         _shareService = shareService;
         _validator = validator;
-        _configuration = Plugin.Instance?.Configuration ?? new PluginConfiguration();
     }
+
+    /// <summary>
+    /// Gets the current plugin configuration.
+    /// </summary>
+    /// <remarks>
+    /// Read per request, never captured: Jellyfin replaces the configuration object on save
+    /// (BasePluginOfT.cs:163-172), so a constructor snapshot would keep serving stale sharing
+    /// settings — a security-relevant failure, since this decides what peers may read.
+    /// </remarks>
+    private PluginConfiguration Configuration => Plugin.Instance?.Configuration ?? new PluginConfiguration();
 
     /// <summary>
     /// Gets the manifest of everything we are willing to serve.
@@ -56,19 +64,19 @@ public class PeerShareController : ControllerBase
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     public async Task<ActionResult<ManifestDocument>> GetManifest(CancellationToken cancellationToken)
     {
-        if (!_validator.IsAuthorizedPeer(User, out var reason))
+        if (!_validator.IsAuthorizedPeer(User, Configuration, out var reason))
         {
             return StatusCode(StatusCodes.Status403Forbidden, reason);
         }
 
-        if (!PeerAccessValidator.IsSharingEnabled(_configuration))
+        if (!PeerAccessValidator.IsSharingEnabled(Configuration))
         {
             // Sharing is off: say so plainly rather than returning an empty manifest, which
             // would look like "this peer has nothing" instead of "this peer declined".
             return StatusCode(StatusCodes.Status403Forbidden, "Sharing is not enabled on this server.");
         }
 
-        var document = await _shareService.BuildAsync(_configuration, cancellationToken).ConfigureAwait(false);
+        var document = await _shareService.BuildAsync(Configuration, cancellationToken).ConfigureAwait(false);
         Response.Headers.ETag = ShareService.ComputeETag(document);
         return document;
     }
@@ -81,19 +89,19 @@ public class PeerShareController : ControllerBase
     [ProducesResponseType(StatusCodes.Status200OK)]
     public ActionResult<ShareInfoResponse> GetInfo()
     {
-        if (!_validator.IsAuthorizedPeer(User, out var reason))
+        if (!_validator.IsAuthorizedPeer(User, Configuration, out var reason))
         {
             return StatusCode(StatusCodes.Status403Forbidden, reason);
         }
 
-        var enabled = PeerAccessValidator.IsSharingEnabled(_configuration);
+        var enabled = PeerAccessValidator.IsSharingEnabled(Configuration);
 
         return new ShareInfoResponse
         {
             PluginVersion = typeof(Plugin).Assembly.GetName().Version?.ToString() ?? "0.1.0",
             SharingEnabled = enabled,
-            SharedLibraryCount = _configuration.Share.LibraryIds.Count,
-            MaxConcurrentUploads = PeerAccessValidator.GetMaxConcurrentUploads(_configuration),
+            SharedLibraryCount = Configuration.Share.LibraryIds.Count,
+            MaxConcurrentUploads = PeerAccessValidator.GetMaxConcurrentUploads(Configuration),
             Message = enabled
                 ? "Sharing is enabled."
                 : "Sharing is disabled on this server, or no library has been granted."

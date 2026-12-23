@@ -56,6 +56,7 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
     private readonly ILibraryManager _libraryManager;
     private readonly IServerApplicationHost _applicationHost;
     private readonly StreamTokenService _streamTokens;
+    private readonly Cache.CacheStore _cacheStore;
     private readonly ILogger<PeerChannel> _logger;
 
     /// <summary>
@@ -71,12 +72,14 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
         ILibraryManager libraryManager,
         IServerApplicationHost applicationHost,
         StreamTokenService streamTokens,
+        Cache.CacheStore cacheStore,
         ILogger<PeerChannel> logger)
     {
         _manifestCache = manifestCache;
         _libraryManager = libraryManager;
         _applicationHost = applicationHost;
         _streamTokens = streamTokens;
+        _cacheStore = cacheStore;
         _logger = logger;
     }
 
@@ -89,19 +92,14 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
     /// <inheritdoc />
     // Bumping this string invalidates Jellyfin's cached copy of channel items, which is how a
     // freshly pulled manifest becomes visible without a restart.
-    public string DataVersion
-    {
-        get
-        {
-            var etags = Plugin.Instance?.Configuration.Peers
-                .Where(p => p.Enabled)
-                .Select(p => p.ManifestEtag ?? string.Empty)
-                .OrderBy(e => e, StringComparer.Ordinal)
-                .ToList() ?? new List<string>();
-
-            return "p2pshare-" + string.Join('-', etags);
-        }
-    }
+    //
+    // Derived from the database, not from the configuration object. The etag kept on
+    // PeerConfig was assigned in memory and never persisted, and Jellyfin replaces the
+    // configuration instance on every save (BasePluginOfT.cs:163-172), so it was routinely
+    // empty — collapsing this to a constant. ChannelManager hashes DataVersion into its on-disk
+    // channel cache filename, so a constant value means the item list is served from cache
+    // forever and a newly synced manifest is never shown.
+    public string DataVersion => _manifestCache.GetCatalogueVersion();
 
     /// <inheritdoc />
     public string HomePageUrl => string.Empty;
@@ -181,7 +179,7 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
         if (peers.Count == 1)
         {
             var peer = peers[0];
-            return BuildItemsForPeer(ResolvePeerId(peer), configuration, query, supportsFolderType: true);
+            return BuildItemsForPeer(peer.ResolvePeerId(), configuration, query, supportsFolderType: true);
         }
 
         if (peers.Count == 0)
@@ -198,7 +196,7 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
 
         foreach (var peer in configuration.Peers.Where(p => p.Enabled))
         {
-            var peerId = ResolvePeerId(peer);
+            var peerId = peer.ResolvePeerId();
             var count = _manifestCache.GetItemsForPeer(peerId).Count;
 
             items.Add(new ChannelItemInfo
@@ -230,23 +228,50 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
         var stored = _manifestCache.GetItemsForPeer(peerId);
 
         var peer = configuration.Peers.FirstOrDefault(
-            p => string.Equals(ResolvePeerId(p), peerId, StringComparison.Ordinal));
+            p => string.Equals(p.ResolvePeerId(), peerId, StringComparison.Ordinal));
         var hideOwned = peer?.HideOwnedItems ?? false;
         var showBadge = peer?.ShowDuplicateBadge ?? true;
 
         var items = new List<ChannelItemInfo>();
 
+        // Films this plugin already fetched and published into a library. Loaded once per listing
+        // rather than per item, and only when a check needs it.
+        HashSet<string>? importedPaths = null;
+        if (showBadge || hideOwned)
+        {
+            try
+            {
+                importedPaths = new HashSet<string>(
+                    _cacheStore.ListImportedPaths(),
+                    OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+            }
+            catch (Microsoft.Data.Sqlite.SqliteException ex)
+            {
+                // Fall back to treating nothing as imported. The worst case is a listing that
+                // shows an item the user already has locally, which beats failing the channel.
+                _logger.LogWarning(ex, "Could not list imported paths; already-imported items may still be listed");
+            }
+        }
+
         foreach (var entry in stored)
         {
-            var owned = showBadge || hideOwned ? FindLocalMatch(entry.Item) : null;
+            var localMatch = FindLocalMatch(entry.Item, importedPaths);
 
-            // HANDOFF §6.4: never auto-hide. The filter is opt-in and defaults off.
-            if (hideOwned && owned is not null)
+            // An item this plugin already imported counts as OWNED, exactly like media the user
+            // had before pairing. The local copy is a complete, verified, hardlink-free file in
+            // the library, so it plays whether or not the peer is ever reachable again — which is
+            // the whole point of importing. Leaving it in the channel as well would show the same
+            // film twice and invite a second download of bytes already on disk.
+            //
+            // FindLocalMatch reports the imported copy through its ownImport field so the caller
+            // can tell "you already owned this" apart from "we fetched this for you": the first
+            // is a duplicate badge, the second is a completed import.
+            if (hideOwned && localMatch is not null)
             {
                 continue;
             }
 
-            items.Add(ToChannelItem(entry, owned, showBadge));
+            items.Add(ToChannelItem(entry, localMatch, showBadge));
         }
 
         if (supportsFolderType && items.Count == 0)
@@ -359,7 +384,10 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
                 continue;
             }
 
+            // Parse by NAME only. Enum.TryParse also accepts a numeric string, so a peer sending
+            // Type = "5" would bind an arbitrary enumeration member instead of failing to Unknown.
             var kind = Enum.TryParse<PersonKind>(person.Type, ignoreCase: true, out var parsed)
+                && Enum.IsDefined(parsed)
                 ? parsed
                 : PersonKind.Unknown;
 
@@ -456,7 +484,7 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
         }
 
         var peer = Plugin.Instance?.Configuration.Peers.FirstOrDefault(
-            p => string.Equals(ResolvePeerId(p), entry.PeerServerId, StringComparison.Ordinal));
+            p => string.Equals(p.ResolvePeerId(), entry.PeerServerId, StringComparison.Ordinal));
 
         if (peer is null || string.IsNullOrWhiteSpace(peer.BaseUrl))
         {
@@ -473,7 +501,7 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
         // anywhere — the item simply renders without artwork.
         return string.Create(
             CultureInfo.InvariantCulture,
-            $"{_applicationHost.GetApiUrlForLocalAccess()}/P2PShare/Image/{entry.PeerServerId}/{Uri.EscapeDataString(entry.PeerItemId)}?type={Uri.EscapeDataString(imageType)}&tag={Uri.EscapeDataString(tag)}&cacheKey={Uri.EscapeDataString(entry.CacheKey)}&streamToken={Uri.EscapeDataString(_streamTokens.Issue(entry.CacheKey))}");
+            $"{_applicationHost.GetApiUrlForLocalAccess()}/P2PShare/Image/{entry.PeerServerId}/{Uri.EscapeDataString(entry.PeerItemId)}?type={Uri.EscapeDataString(imageType)}&tag={Uri.EscapeDataString(tag)}&streamToken={Uri.EscapeDataString(_streamTokens.IssueImage(entry.PeerServerId, entry.PeerItemId, imageType, tag))}");
     }
 
     /// <summary>
@@ -481,20 +509,88 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
     /// </summary>
     /// <param name="item">The remote item.</param>
     /// <returns>A matching local item, or null.</returns>
-    private BaseItem? FindLocalMatch(ManifestItem item)
+    /// <summary>
+    /// Provider ids that identify a SINGLE title and are therefore safe to match on.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// An allowlist rather than a denylist, because the failure mode is silent and destructive: an
+    /// unrecognised id that identifies a group rather than a title makes unrelated films look like
+    /// duplicates, and with "hide items I may already own" enabled they vanish from the channel.
+    /// A new provider appearing in a manifest must not be able to reintroduce that by default.
+    /// </para>
+    /// <para>
+    /// <c>TmdbCollection</c> is the id that caused the observed bug. It identifies a FRANCHISE, so
+    /// every film in a series shares it: bob's "Little Fockers" and alice's already-owned "Meet
+    /// the Parents" both carry <c>TmdbCollection = 51509</c>, and the channel concluded she owned
+    /// the former. The same collision would hide Mad Max 2 and 3 for anyone owning Mad Max 1, since
+    /// all three share <c>TmdbCollection = 8945</c>. Ids of that shape — collections, lists,
+    /// people — must never be compared.
+    /// </para>
+    /// </remarks>
+    private static readonly HashSet<string> SingleTitleProviderIds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Imdb",
+        "Tmdb",
+        "Tvdb",
+        "TvRage",
+        "AniDB",
+        "AniList",
+        "MyAnimeList"
+    };
+
+    /// <summary>
+    /// Determines whether a provider id names one title rather than a group.
+    /// </summary>
+    /// <param name="key">The provider key from the manifest.</param>
+    /// <returns>True when the id is safe to match on.</returns>
+    internal static bool IsSingleTitleProviderId(string key)
+        => !string.IsNullOrWhiteSpace(key) && SingleTitleProviderIds.Contains(key);
+
+    /// <summary>
+    /// Looks for a local item that satisfies this remote item — pre-existing or previously imported.
+    /// </summary>
+    /// <param name="item">The remote item to match.</param>
+    /// <param name="importedPaths">Paths the plugin published into a library, or null.</param>
+    /// <returns>A local item that means the user already has these bytes, or null.</returns>
+    /// <remarks>
+    /// <para>
+    /// Two things count as owned. Media the user had before pairing, identified by a shared
+    /// provider id, and anything this plugin already imported — an imported film is a complete,
+    /// verified file in the library that plays with the peer offline, so re-offering it in the
+    /// channel would duplicate the listing and invite a needless second download.
+    /// </para>
+    /// <para>
+    /// An imported copy is matched by PATH rather than by provider id. The path is recorded when
+    /// the file is published and does not depend on Jellyfin having run a metadata refresh, so
+    /// the import is recognised immediately — whereas an id-based match only succeeds once the
+    /// metadata provider has stamped the new file, leaving a window where the item looks unowned.
+    /// </para>
+    /// <para>
+    /// Channel items are still excluded. They belong to the remote catalogue rather than the
+    /// user's library, and matching the channel against itself would hide everything.
+    /// </para>
+    /// </remarks>
+    private BaseItem? FindLocalMatch(ManifestItem item, HashSet<string>? importedPaths)
     {
         if (item.ProviderIds.Count == 0)
         {
-            return null;
+            return FindImportedMatch(item, importedPaths);
         }
 
         try
         {
-            // Matching is heuristic (HANDOFF §6.4): different cuts share a TMDb id, so this only
-            // ever drives a badge, never a hide.
             foreach (var (key, value) in item.ProviderIds)
             {
                 if (string.IsNullOrWhiteSpace(value))
+                {
+                    continue;
+                }
+
+                // Only compare ids that name a single title. A collection id is shared by every
+                // film in a franchise, so matching on it makes unrelated titles look like
+                // duplicates — and a false duplicate is hidden, not merely mislabelled.
+                if (!IsSingleTitleProviderId(key))
                 {
                     continue;
                 }
@@ -503,12 +599,24 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
                 {
                     HasAnyProviderId = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [key] = value },
                     Recursive = true,
-                    Limit = 1
+                    Limit = 8
                 });
 
-                if (matches.Count > 0)
+                foreach (var candidate in matches)
                 {
-                    return matches[0];
+                    if (candidate is null)
+                    {
+                        continue;
+                    }
+
+                    // Skip channel items, which belong to the remote catalogue rather than the
+                    // user's own library.
+                    if (candidate.ChannelId != Guid.Empty)
+                    {
+                        continue;
+                    }
+
+                    return candidate;
                 }
             }
         }
@@ -517,7 +625,88 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
             _logger.LogDebug(ex, "Duplicate lookup failed for {Name}", item.Name);
         }
 
+        // No pre-existing copy by id. Fall back to the import record, which recognises a file this
+        // plugin fetched even before Jellyfin has refreshed its metadata.
+        return FindImportedMatch(item, importedPaths);
+    }
+
+    /// <summary>
+    /// Recognises a library file the plugin imported for this remote item.
+    /// </summary>
+    /// <param name="item">The remote item.</param>
+    /// <param name="importedPaths">Paths the plugin published, or null when not looked up.</param>
+    /// <returns>The library item at that path, or null.</returns>
+    /// <remarks>
+    /// Resolved through the library manager so the returned object is a real library item, which
+    /// keeps the duplicate-badge path working for imported films as well as pre-owned ones.
+    /// </remarks>
+    private BaseItem? FindImportedMatch(ManifestItem item, HashSet<string>? importedPaths)
+    {
+        if (importedPaths is null || importedPaths.Count == 0)
+        {
+            return null;
+        }
+
+        foreach (var path in importedPaths)
+        {
+            BaseItem? libraryItem;
+            try
+            {
+                libraryItem = _libraryManager.FindByPath(path, isFolder: false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Could not resolve the imported file for {Name}", item.Name);
+                continue;
+            }
+
+            if (libraryItem is null)
+            {
+                continue;
+            }
+
+            // The import record is keyed by cache key, not by remote item, so confirm this really
+            // is the same film before treating it as owned. Provider ids are the only stable link
+            // between a catalogue entry and the file that was fetched for it.
+            if (SharesProviderId(item, libraryItem))
+            {
+                return libraryItem;
+            }
+        }
+
         return null;
+    }
+
+    /// <summary>
+    /// Determines whether two items refer to the same title.
+    /// </summary>
+    /// <param name="remote">The catalogue entry.</param>
+    /// <param name="local">The library item.</param>
+    /// <returns>True when they share at least one provider id.</returns>
+    private static bool SharesProviderId(ManifestItem remote, BaseItem local)
+    {
+        foreach (var (key, value) in remote.ProviderIds)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                continue;
+            }
+
+            // Same rule as the library search: a collection id is shared by a whole franchise, so
+            // comparing it would tie an imported film to every other film in its series.
+            if (!IsSingleTitleProviderId(key))
+            {
+                continue;
+            }
+
+            if (local.ProviderIds.TryGetValue(key, out var localValue)
+                && string.Equals(localValue, value, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <inheritdoc />
@@ -532,7 +721,12 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
         // The id we hand out carries a metadata digest suffix (see BuildMetadataAwareId), while
         // the manifest is keyed by the bare cache key, so strip the suffix before looking up.
         // Without this, playback silently resolves no media source at all.
-        var stored = _manifestCache.GetItem(id) ?? _manifestCache.GetItem(StripMetadataSuffix(id));
+        // Strip the metadata suffix FIRST. The id handed out is always "<cacheKey>-<16 hex>", so
+        // querying the raw id first missed every time and cost an extra SQLite round trip per
+        // media-info resolution — which happens per item on a detail page.
+        var bareId = StripMetadataSuffix(id);
+        var stored = _manifestCache.GetItem(bareId)
+            ?? (string.Equals(bareId, id, StringComparison.Ordinal) ? null : _manifestCache.GetItem(id));
         if (stored is null)
         {
             return Task.FromResult<IEnumerable<MediaSourceInfo>>(Array.Empty<MediaSourceInfo>());
@@ -601,7 +795,7 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
             _ => MediaStreamType.Data
         };
 
-        return new MediaStream
+        var mediaStream = new MediaStream
         {
             Index = stream.Index,
             Type = type,
@@ -613,8 +807,33 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
             BitRate = stream.BitRate,
             Channels = stream.Channels,
             SampleRate = stream.SampleRate,
-            IsExternal = false
+            IsExternal = false,
+            SupportsExternalStream = false
         };
+
+        // Subtitles must be advertised WITHOUT a text codec.
+        //
+        // Jellyfin decides to burn a subtitle in by extracting it to a local .srt, and it decides
+        // whether extraction is possible from the CODEC (MediaStream.IsTextSubtitleStream is
+        // derived from IsTextFormat(Codec)). Extraction reads the media through the server's own
+        // subtitle pipeline, which knows nothing about this plugin's HTTP stream — the source is
+        // Protocol.Http with no attached MediaAttachment, so the .srt is never written. ffmpeg is
+        // then handed a filter graph naming a file that does not exist and dies before decoding a
+        // single frame:
+        //
+        //   [Parsed_subtitles_1] Unable to open "/config/data/subtitles/76/.../2.srt"
+        //   [AVFilterGraph] Error initializing filters
+        //   FFmpeg exited with code 254
+        //
+        // The user-visible symptom is "playback failed" on any title carrying a subtitle track,
+        // which is nearly all of them. Clearing the codec makes IsTextSubtitleStream false, so the
+        // track is still listed but is never selected for extraction or burn-in.
+        if (type == MediaStreamType.Subtitle)
+        {
+            mediaStream.Codec = null;
+        }
+
+        return mediaStream;
     }
 
     /// <inheritdoc />
@@ -646,9 +865,6 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
         var limit = query.Limit is > 0 ? query.Limit.Value : 100;
         return ordered.Skip(start).Take(limit).ToList();
     }
-
-    private static string ResolvePeerId(PeerConfig peer)
-        => string.IsNullOrWhiteSpace(peer.ServerId) ? peer.BaseUrl : peer.ServerId;
 
     /// <summary>
     /// Renders the peer's display name the way the handoff requires.

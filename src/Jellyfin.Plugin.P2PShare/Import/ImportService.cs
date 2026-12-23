@@ -145,6 +145,17 @@ public sealed class ImportService
             return false;
         }
 
+        // Guard 1b: the bytes were actually verified.
+        //
+        // A completed download is only trustworthy once CacheVerifier has confirmed it, which
+        // stamps verified_at. Without this check an entry that reached Complete by some other
+        // route could be hardlinked into the library unchecked.
+        if (record.VerifiedAt is null)
+        {
+            _logger.LogDebug("Skipping import of {Key}: it has not been verified yet", cacheKey);
+            return false;
+        }
+
         var source = ResolveCompleteFile(record);
         if (source is null)
         {
@@ -152,6 +163,26 @@ public sealed class ImportService
             await _cacheStore.UpsertAsync(cacheKey, CacheEntryState.Corrupt, 0, record.TotalBytes)
                 .ConfigureAwait(false);
             return false;
+        }
+
+        // Guard 1c: never import a file that is still being appended to.
+        //
+        // ResolveCompleteFile can return the .part path (the Windows "rename refused" case). A
+        // hardlink shares the inode, so linking a growing file puts it in the library while the
+        // downloader is still writing, and if the download later fails verification the cache
+        // copy may be reclaimed while the library link keeps the truncated inode alive forever.
+        // A stale, corrupt media file in the library is worse than a late import.
+        if (!string.Equals(source, record.FinalPath, StringComparison.Ordinal))
+        {
+            var handle = _cacheStore.GetLiveHandle(cacheKey);
+            if (handle is null || handle.IsFillInProgress)
+            {
+                _logger.LogDebug(
+                    "Skipping import of {Key}: the file is still being downloaded ({Path})",
+                    cacheKey,
+                    source);
+                return false;
+            }
         }
 
         // Guard 2: nobody is watching it right now.
@@ -171,7 +202,7 @@ public sealed class ImportService
         // Guard 3: the per-peer auto-import toggle and size cap. Auto-import consumes permanent
         // storage, so a 100 GB cache ceiling must not silently become a full disk.
         var peer = configuration.Peers.FirstOrDefault(
-            p => string.Equals(ResolvePeerId(p), stored.PeerServerId, StringComparison.Ordinal));
+            p => string.Equals(p.ResolvePeerId(), stored.PeerServerId, StringComparison.Ordinal));
 
         if (peer is null || !peer.AutoImport)
         {
@@ -208,39 +239,63 @@ public sealed class ImportService
             return false;
         }
 
-        Directory.CreateDirectory(plan.DestinationFolder);
-
-        if (File.Exists(plan.DestinationPath))
+        // Serialise against verification and eviction for this key. The store's per-key gate
+        // exists for exactly this, and the import path previously never took it — so a sweep
+        // could hardlink a file while CacheVerifier was mid-promotion, or while CacheEvictor was
+        // reclaiming the very entry being linked.
+        using (await _cacheStore.AcquireKeyGateAsync(cacheKey).ConfigureAwait(false))
         {
-            // Already there: mark imported so we stop retrying it forever.
-            await MarkImportedAsync(cacheKey).ConfigureAwait(false);
-            return false;
-        }
+            Directory.CreateDirectory(plan.DestinationFolder);
 
-        // Try the link, and fall back to a copy if it genuinely fails.
-        //
-        // The result MUST be checked. Calling TryCreate and ignoring its return value meant a
-        // failed link still logged success, marked the row imported, and left no file at all —
-        // the item then vanished from every retry because "imported" is permanent. Preferring the
-        // real attempt over a separate probe also removes a race: the probe creates and deletes a
-        // file, and the link can still fail afterwards.
-        var linked = HardLink.TryCreate(plan.DestinationPath, source);
+            if (File.Exists(plan.DestinationPath))
+            {
+                // Already there: mark imported so we stop retrying it forever.
+                //
+                // The normal case now, not an edge case. The verifier publishes a completed
+                // download straight to this path, so by the time the sweep looks the bytes are
+                // already in the library and there is nothing to move. Treating this as "done"
+                // rather than as a link target is what keeps the whole flow to a single copy.
+                await MarkImportedAsync(cacheKey).ConfigureAwait(false);
+                return false;
+            }
 
-        if (linked && File.Exists(plan.DestinationPath))
-        {
-            _logger.LogInformation("Hardlinked {Name} into {Path}", stored.Name, plan.DestinationPath);
-        }
-        else
-        {
-            // Cross-device, or the link was refused. Copy instead, and keep the cache file: an
-            // in-flight stream may still hold that path (HANDOFF §6.3), and the cache is what
-            // makes the item playable if the peer disappears.
-            _logger.LogInformation(
-                "Could not hardlink {Name} (target may be on another filesystem); copying to {Path}",
-                stored.Name,
-                plan.DestinationPath);
+            // The file is still only in the cache, which happens when verification ran with no
+            // import path configured and one has since been set. Prefer a link — it costs no
+            // space — but a link cannot cross a filesystem or a mount root, so fall back to a
+            // move, and only then to a copy.
+            //
+            // A MOVE is the better fallback of the two: it leaves exactly one copy of the bytes
+            // and needs no further space. It is safe because an in-flight reader holds the file
+            // open by handle, and this runs under the key gate, so nothing else can be appending.
+            // A copy is the last resort, and is the only path that duplicates the film.
+            if (!HardLink.TryCreate(plan.DestinationPath, source) || !File.Exists(plan.DestinationPath))
+            {
+                try
+                {
+                    File.Move(source, plan.DestinationPath, overwrite: true);
+                    _logger.LogInformation(
+                        "Moved {Name} into {Path} (no hardlink possible on this layout)",
+                        stored.Name,
+                        plan.DestinationPath);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Last resort: duplicate the bytes. Keep the cache file, because a reader may
+                    // still hold that path and it is what makes the item playable if the peer
+                    // disappears.
+                    _logger.LogWarning(
+                        ex,
+                        "Could not move {Name} into {Path}; copying instead (this duplicates the file)",
+                        stored.Name,
+                        plan.DestinationPath);
 
-            await CopyFileAsync(source, plan.DestinationPath, cancellationToken).ConfigureAwait(false);
+                    await CopyFileAsync(source, plan.DestinationPath, cancellationToken).ConfigureAwait(false);
+                }
+            }
+            else
+            {
+                _logger.LogInformation("Hardlinked {Name} into {Path}", stored.Name, plan.DestinationPath);
+            }
         }
 
         // Only claim success once the bytes are genuinely at the destination. Marking a failed
@@ -326,6 +381,8 @@ public sealed class ImportService
                    verified_at, last_played_at, pinned, imported, sha256
             FROM cache_entry
             WHERE state = 'Complete' AND imported = 0
+              AND verified_at IS NOT NULL
+              AND final_path IS NOT NULL
             """;
 
         using var reader = command.ExecuteReader();
@@ -339,6 +396,7 @@ public sealed class ImportService
                 FinalPath = reader.IsDBNull(3) ? null : reader.GetString(3),
                 BytesPresent = reader.GetInt64(4),
                 TotalBytes = reader.GetInt64(5),
+                VerifiedAt = reader.IsDBNull(6) ? null : DateTime.Parse(reader.GetString(6), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
                 Pinned = reader.GetInt64(8) != 0,
                 Imported = reader.GetInt64(9) != 0
             });
@@ -381,6 +439,20 @@ public sealed class ImportService
         string? reason)
     {
         using var connection = _stateStore.OpenConnection();
+
+        // Prune first. A permanently blocked item is re-planned on EVERY sweep, so without
+        // retention this table grew monotonically on a server that simply could not import one
+        // item — which is the normal state of affairs before an import folder is configured.
+        using (var prune = connection.CreateCommand())
+        {
+            prune.CommandText =
+                "DELETE FROM import_plan WHERE created_at < $cutoff";
+            prune.Parameters.AddWithValue(
+                "$cutoff",
+                DateTime.UtcNow.AddDays(-30).ToString("O", CultureInfo.InvariantCulture));
+            prune.ExecuteNonQuery();
+        }
+
         using var command = connection.CreateCommand();
         command.CommandText = """
             INSERT INTO import_plan (cache_key, peer_server_id, target_path, status, reason, created_at)
@@ -402,18 +474,41 @@ public sealed class ImportService
 
     private static async Task CopyFileAsync(string source, string destination, CancellationToken cancellationToken)
     {
-        var temp = destination + ".p2pshare-partial";
+        // Unique per attempt. A fixed temp name meant two concurrent importers — a manual "Run"
+        // overlapping the nightly trigger — wrote the same scratch file, and the loser's
+        // File.Move could publish a half-written mix into the library.
+        var temp = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{destination}.p2pshare-partial-{Guid.NewGuid():N}");
 
-        await using (var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read, 1024 * 1024, true))
-        await using (var output = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 1024 * 1024, true))
+        try
         {
-            await input.CopyToAsync(output, cancellationToken).ConfigureAwait(false);
+            await using (var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read, 1024 * 1024, true))
+            await using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1024 * 1024, true))
+            {
+                await input.CopyToAsync(output, cancellationToken).ConfigureAwait(false);
+            }
+
+            // Atomic publish so a scan never sees a half-written file.
+            File.Move(temp, destination, overwrite: true);
         }
-
-        // Atomic publish so a scan never sees a half-written file.
-        File.Move(temp, destination, overwrite: true);
+        finally
+        {
+            // The scratch file lives in the user's MEDIA LIBRARY, so a cancelled sweep or a failed
+            // Move would otherwise leave a stray .p2pshare-partial-* file for the scanner to
+            // report as an unknown video. Always clean up; the destination is only ever the
+            // published name.
+            try
+            {
+                if (File.Exists(temp))
+                {
+                    File.Delete(temp);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Nothing more we can do; the unique name means it cannot poison a later attempt.
+            }
+        }
     }
-
-    private static string ResolvePeerId(PeerConfig peer)
-        => string.IsNullOrWhiteSpace(peer.ServerId) ? peer.BaseUrl : peer.ServerId;
 }

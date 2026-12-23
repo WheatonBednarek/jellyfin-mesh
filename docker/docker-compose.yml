@@ -38,11 +38,23 @@ services:
       # Cache and imports share ONE mount: a hardlink across separate bind mounts fails with
       # EXDEV even when df reports the same device, turning every import into a full copy.
       - ./data/alice/storage:/storage
-      # Real movies from gift/. Alice owns the Mad Max trilogy.
-      # Where completed peer downloads are imported into a real library.
-      - ../gift/Mad Max(1979):/media/alice/Mad Max (1979):ro
-      - "../gift/Mad Max 2 The Road Warrior (1981):/media/alice/Mad Max 2 The Road Warrior (1981):ro"
-      - "../gift/Mad Max Beyond Thunderdome(1985):/media/alice/Mad Max Beyond Thunderdome (1985):ro"
+      # Alice's media, as ONE folder. She owns the Mad Max trilogy.
+      #
+      # A single media mount rather than one bind per film: the library scans one root, so adding
+      # a title is a file drop rather than a compose edit, and the mount list stays readable.
+      #
+      # WRITABLE ON PURPOSE — this is a test rig, and testing "what happens when a peer's media
+      # disappears" requires deleting it from inside the container. A read-only mount made that
+      # impossible (the delete failed with "Read-only file system").
+      #
+      # The files here are HARDLINKS to gift/, so they cost no extra disk (link count 3: gift/,
+      # .scratch/gift-backup/, and this folder). Deleting through this mount removes only the link
+      # inside media/alice — the originals in gift/ and the backup survive, which is what makes
+      # destructive testing safe here.
+      #
+      # A real deployment should mount a peer's shared media read-only: the plugin never writes to
+      # a peer's library, only to its own import path.
+      - ./media/alice:/media/alice
       - ./data/alice/plugins:/config/plugins
       - ./entrypoint.sh:/entrypoint-p2p.sh:ro
       # Mount the built assembly directly: the image has no unzip/python to extract a zip.
@@ -73,9 +85,25 @@ services:
       - ./data/bob/config:/config
       - ./data/bob/storage:/storage
       # Bob owns the other three.
-      - "../gift/Little Fockers (2010):/media/bob/Little Fockers (2010):ro"
-      - "../gift/Meet the Parents (2000):/media/bob/Meet the Parents (2000):ro"
-      - "../gift/The Holdovers (2023):/media/bob/The Holdovers (2023):ro"
+      # Writable and hardlinked, matching Alice: see the note above her media mount.
+      - ./media/bob:/media/bob
+      #
+      # ONE library location, on purpose.
+      #
+      # The plugin publishes a completed download straight into the library, so the bytes are
+      # renamed once and then read back from there. There is no hardlink and no second copy, and
+      # nothing here needs to share a filesystem with the cache.
+      #
+      # That is a deliberate change from the earlier hardlink design. Hardlinking avoided a second
+      # copy, but it made the import target's mount layout load-bearing: a hardlink cannot cross a
+      # Docker mount root — measured on this host, it fails with EXDEV even between two mounts
+      # backing the identical host directory — so the plugin silently fell back to copying and
+      # duplicated several GB. Publishing by rename removes the constraint entirely.
+      #
+      # The library root is a plain directory inside the storage mount, so it is durable across
+      # `docker compose up` and the scanner can see it. Imported films and Bob's own films are both
+      # served from their real paths; the cache under /storage/cache stays the plugin's scratch
+      # space and the fallback copy of anything not yet imported.
       - ./data/bob/plugins:/config/plugins
       - ./entrypoint.sh:/entrypoint-p2p.sh:ro
       # Mount the built assembly directly: the image has no unzip/python to extract a zip.

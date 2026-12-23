@@ -52,8 +52,52 @@ public sealed class PeerClient : IDisposable
     {
         ArgumentException.ThrowIfNullOrEmpty(relativePath);
 
+        return new Uri(BuildBaseUri(), relativePath);
+    }
+
+    /// <summary>
+    /// Gets the peer's validated base URI.
+    /// </summary>
+    /// <returns>The base URI.</returns>
+    /// <exception cref="InvalidOperationException">The configured base URL is unusable.</exception>
+    /// <remarks>
+    /// Validates the scheme rather than passing the operator's string straight to
+    /// <see cref="Uri"/>. Without an allowlist a BaseUrl of <c>file:///etc/</c> or any other
+    /// scheme was accepted, and the authentication POST would then be attempted against it.
+    /// The check lives here so every caller — manifest, blob, image and authentication — shares
+    /// one decision.
+    /// </remarks>
+    public Uri BuildBaseUri()
+    {
         var baseUrl = Config.BaseUrl.TrimEnd('/');
-        return new Uri(string.Concat(baseUrl, relativePath), UriKind.Absolute);
+
+        if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri))
+        {
+            throw new InvalidOperationException(
+                string.Create(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    $"Peer '{Config.Name}' has an unparseable base URL."));
+        }
+
+        if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)
+        {
+            throw new InvalidOperationException(
+                string.Create(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    $"Peer '{Config.Name}' uses the unsupported scheme '{uri.Scheme}'; only http and https are allowed."));
+        }
+
+        if (!string.IsNullOrEmpty(uri.UserInfo))
+        {
+            // Credentials in the URL would be sent as a Basic header to whatever host is named,
+            // and would be logged with the URL.
+            throw new InvalidOperationException(
+                string.Create(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    $"Peer '{Config.Name}' embeds credentials in its base URL; use the username and password fields instead."));
+        }
+
+        return uri;
     }
 
     /// <summary>
