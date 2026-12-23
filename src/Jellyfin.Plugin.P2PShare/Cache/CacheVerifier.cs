@@ -330,7 +330,7 @@ public sealed class CacheVerifier
     private string? ResolveLibraryPath(CacheEntryRecord record)
     {
         var configuration = Plugin.Instance?.Configuration;
-        if (configuration is null || string.IsNullOrWhiteSpace(configuration.ImportPath))
+        if (configuration is null || !configuration.HasAnyImportPath)
         {
             return null;
         }
@@ -357,7 +357,7 @@ public sealed class CacheVerifier
                 stored.Item,
                 record.CacheKey,
                 record.PartPath,
-                configuration.ImportPath);
+                configuration);
 
             return plan.IsActionable && plan.DestinationPath.Length > 0
                 ? plan.DestinationPath

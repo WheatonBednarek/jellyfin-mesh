@@ -119,7 +119,7 @@ public class SingleLocationImportTests
                 Container = "mkv"
             };
 
-            var plan = planner.Plan(item, new string('b', 64), source, root);
+            var plan = planner.Plan(item, new string('b', 64), source, TestConfiguration.ForRoot(root));
 
             Assert.True(plan.IsActionable);
             Assert.StartsWith(Path.GetFullPath(root), Path.GetFullPath(plan.DestinationPath), StringComparison.Ordinal);

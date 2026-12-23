@@ -77,9 +77,9 @@ public sealed class ImportService
     {
         ArgumentNullException.ThrowIfNull(configuration);
 
-        if (string.IsNullOrWhiteSpace(configuration.ImportPath))
+        if (!configuration.HasAnyImportPath)
         {
-            _logger.LogInformation("No import path configured; skipping the import sweep");
+            _logger.LogInformation("No import folder configured for any media type; skipping the import sweep");
             return 0;
         }
 
@@ -220,7 +220,7 @@ public sealed class ImportService
             return false;
         }
 
-        var plan = _planner.Plan(stored.Item, cacheKey, source, configuration.ImportPath);
+        var plan = _planner.Plan(stored.Item, cacheKey, source, configuration);
         if (!plan.IsActionable)
         {
             _logger.LogWarning("Cannot import {Name}: {Reason}", stored.Name, plan.BlockingReason);

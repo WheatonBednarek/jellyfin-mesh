@@ -496,7 +496,7 @@ public class ReviewRegressionTests
                 Container = container
             };
 
-            var plan = planner.Plan(item, new string('b', 64), source, root);
+            var plan = planner.Plan(item, new string('b', 64), source, TestConfiguration.ForRoot(root));
 
             Assert.True(
                 plan.DestinationPath.EndsWith(expected, StringComparison.Ordinal),

@@ -110,7 +110,7 @@ public class ImportPlannerTests
     {
         var item = new ManifestItem { Name = "Some Film", ProductionYear = 1999, Container = "mkv", Kind = "Movie" };
 
-        var plan = _planner.Plan(item, "key", _source, "/media/shared");
+        var plan = _planner.Plan(item, "key", _source, TestConfiguration.ForRoot("/media/shared"));
 
         Assert.True(plan.IsActionable, plan.BlockingReason);
         Assert.Equal("/media/shared/Some Film (1999)/Some Film (1999).mkv", plan.DestinationPath);
@@ -121,7 +121,7 @@ public class ImportPlannerTests
     {
         var item = new ManifestItem { Name = "Some Film", Container = "mp4", Kind = "Movie" };
 
-        var plan = _planner.Plan(item, "key", _source, "/media/shared");
+        var plan = _planner.Plan(item, "key", _source, TestConfiguration.ForRoot("/media/shared"));
 
         Assert.True(plan.IsActionable, plan.BlockingReason);
         Assert.Equal("/media/shared/Some Film/Some Film.mp4", plan.DestinationPath);
@@ -140,7 +140,7 @@ public class ImportPlannerTests
             Kind = "Episode"
         };
 
-        var plan = _planner.Plan(item, "key", _source, "/media/tv");
+        var plan = _planner.Plan(item, "key", _source, TestConfiguration.ForRoot("/media/tv"));
 
         Assert.True(plan.IsActionable, plan.BlockingReason);
         Assert.Equal("/media/tv/A Show/Season 01/A Show S01E02.mkv", plan.DestinationPath);
@@ -159,7 +159,7 @@ public class ImportPlannerTests
             Kind = "Episode"
         };
 
-        var plan = _planner.Plan(item, "key", _source, "/media/tv");
+        var plan = _planner.Plan(item, "key", _source, TestConfiguration.ForRoot("/media/tv"));
 
         Assert.Equal("/media/tv/Show/Season 12/Show S12E07.mkv", plan.DestinationPath);
     }
@@ -170,7 +170,7 @@ public class ImportPlannerTests
         // Better to refuse than to file a TV episode as a movie and scrape it wrongly.
         var item = new ManifestItem { Name = "Ep", IndexNumber = 1, ParentIndexNumber = 1, Kind = "Episode" };
 
-        var plan = _planner.Plan(item, "key", _source, "/media/tv");
+        var plan = _planner.Plan(item, "key", _source, TestConfiguration.ForRoot("/media/tv"));
 
         Assert.False(plan.IsActionable);
         Assert.Contains("series name", plan.BlockingReason, StringComparison.OrdinalIgnoreCase);
@@ -181,7 +181,7 @@ public class ImportPlannerTests
     {
         var item = new ManifestItem { Name = "Ep", SeriesName = "Show", Kind = "Episode" };
 
-        var plan = _planner.Plan(item, "key", _source, "/media/tv");
+        var plan = _planner.Plan(item, "key", _source, TestConfiguration.ForRoot("/media/tv"));
 
         Assert.False(plan.IsActionable);
     }
@@ -191,7 +191,7 @@ public class ImportPlannerTests
     {
         var item = new ManifestItem { Name = "Film", Container = "mkv" };
 
-        var plan = _planner.Plan(item, "key", "/nonexistent/file.mkv", "/media");
+        var plan = _planner.Plan(item, "key", "/nonexistent/file.mkv", TestConfiguration.ForRoot("/media"));
 
         Assert.False(plan.IsActionable);
     }
@@ -234,7 +234,7 @@ public class ImportPlannerTests
     {
         var item = new ManifestItem { Name = "   ", Container = "mkv" };
 
-        var plan = _planner.Plan(item, "key", _source, "/media");
+        var plan = _planner.Plan(item, "key", _source, TestConfiguration.ForRoot("/media"));
 
         Assert.False(plan.IsActionable);
     }

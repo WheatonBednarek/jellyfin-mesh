@@ -104,7 +104,7 @@ public class AdminController : ControllerBase
             CachedItemCount = cachedItems,
             PeerCount = configuration.Peers.Count(p => p.Enabled),
             SharingEnabled = PeerAccessValidator.IsSharingEnabled(configuration),
-            ImportPath = configuration.ImportPath,
+            ImportPaths = configuration.ImportPaths ?? new List<ImportPathEntry>(),
             ImportDryRun = configuration.ImportDryRun
         };
     }
@@ -238,13 +238,9 @@ public class AdminController : ControllerBase
                 continue;
             }
 
-            var root = string.IsNullOrWhiteSpace(configuration.ImportPath)
-                ? "(no import folder configured)"
-                : configuration.ImportPath;
-
-            var plan = string.IsNullOrWhiteSpace(configuration.ImportPath)
-                ? new ImportPlan { CacheKey = record.CacheKey, BlockingReason = "No import folder configured." }
-                : _importPlanner.Plan(stored.Item, record.CacheKey, source, root);
+            // The planner resolves the destination from the item's own media kind, so a dry run
+            // reports exactly where that type's files are configured to go.
+            var plan = _importPlanner.Plan(stored.Item, record.CacheKey, source, configuration);
 
             rows.Add(new ImportPlanResponse
             {
@@ -272,9 +268,9 @@ public class AdminController : ControllerBase
     {
         var configuration = Plugin.Instance?.Configuration ?? new PluginConfiguration();
 
-        if (string.IsNullOrWhiteSpace(configuration.ImportPath))
+        if (!configuration.HasAnyImportPath)
         {
-            return BadRequest("No import folder is configured.");
+            return BadRequest("No import folder is configured for any media type.");
         }
 
         var imported = await _importService.SweepAsync(configuration, cancellationToken).ConfigureAwait(false);
@@ -360,7 +356,8 @@ public class StatusResponse
     public bool SharingEnabled { get; set; }
 
     /// <summary>Gets or sets the import folder.</summary>
-    public string ImportPath { get; set; } = string.Empty;
+    /// <summary>Gets or sets the configured import folder per media kind.</summary>
+    public List<ImportPathEntry> ImportPaths { get; set; } = new();
 
     /// <summary>Gets or sets a value indicating whether imports are dry-run only.</summary>
     public bool ImportDryRun { get; set; }

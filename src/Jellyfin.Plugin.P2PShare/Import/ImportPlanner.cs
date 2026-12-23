@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using Jellyfin.Plugin.P2PShare.Configuration;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -53,17 +54,44 @@ public sealed class ImportPlanner
     /// <param name="item">The manifest item.</param>
     /// <param name="cacheKey">Its cache key.</param>
     /// <param name="sourcePath">The complete cache file.</param>
-    /// <param name="importRoot">The target library folder.</param>
+    /// <param name="configuration">Plugin configuration, supplying the per-type import folders.</param>
     /// <returns>The plan.</returns>
-    public ImportPlan Plan(ManifestItem item, string cacheKey, string sourcePath, string importRoot)
+    /// <remarks>
+    /// The destination root is chosen by the item's media kind. Jellyfin libraries are typed, so a
+    /// film and an episode belong in different libraries and therefore different folders; filing
+    /// both under one root puts one of them where nothing scans it correctly.
+    /// </remarks>
+    public ImportPlan Plan(
+        ManifestItem item,
+        string cacheKey,
+        string sourcePath,
+        PluginConfiguration configuration)
     {
         ArgumentNullException.ThrowIfNull(item);
         ArgumentException.ThrowIfNullOrEmpty(cacheKey);
         ArgumentException.ThrowIfNullOrEmpty(sourcePath);
-        ArgumentException.ThrowIfNullOrEmpty(importRoot);
+        ArgumentNullException.ThrowIfNull(configuration);
+
+        var plan = new ImportPlan
+        {
+            CacheKey = cacheKey,
+            SourcePath = sourcePath
+        };
+
+        var importRoot = configuration.GetImportPath(item.Kind);
+        if (importRoot is null)
+        {
+            // No folder configured for this kind. Blocking is the correct outcome: importing
+            // somewhere arbitrary would place the file where no library scans it, which looks
+            // like a lost download.
+            plan.BlockingReason = string.Create(
+                CultureInfo.InvariantCulture,
+                $"No import folder is configured for '{item.Kind}' items.");
+            return plan;
+        }
 
         var extension = NormalizeExtension(item.Container);
-        var plan = new ImportPlan
+        plan = new ImportPlan
         {
             CacheKey = cacheKey,
             SourcePath = sourcePath

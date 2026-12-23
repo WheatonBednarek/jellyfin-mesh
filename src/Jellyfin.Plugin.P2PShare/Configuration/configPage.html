@@ -120,14 +120,19 @@
                         <span>Dry run (show planned paths without writing anything)</span>
                     </label>
 
-                    <div class="inputContainer">
-                        <label class="inputLabel" for="importPath">Import folder</label>
-                        <input type="text" id="importPath" is="emby-input" />
-                        <div class="fieldDescription">
-                            A folder Jellyfin already scans. Files are named by Jellyfin's
-                            conventions, e.g. <code>Some Film (1999)/Some Film (1999).mkv</code>.
-                        </div>
-                    </div>
+                    <!--
+                      One import folder PER MEDIA TYPE, built by the page.
+
+                      Jellyfin libraries are typed, so a film and an episode must land in different
+                      libraries: a Movies library expects <code>Name (Year)/file</code> and a Shows
+                      library expects <code>Series/Season NN/file</code>. A single shared folder
+                      cannot satisfy both, and filing an episode into a Movies library makes it
+                      appear as a broken film.
+
+                      Rendered from ImportMediaKind.Configurable so adding a media type later needs
+                      no change here.
+                    -->
+                    <div id="importPaths"></div>
                 </div>
 
                 <div>
@@ -252,6 +257,61 @@
 
             // ---- libraries ---------------------------------------------------
 
+            // Media types the plugin can import, and the label to show for each.
+            //
+            // Mirrors ImportMediaKind.Configurable on the server. The plugin reads the map by
+            // media kind, so the keys here must match exactly; an unrecognised key would leave
+            // that type unimportable.
+            var IMPORT_MEDIA_KINDS = [
+                { Kind: 'Movie', Label: 'Movies' },
+                { Kind: 'Episode', Label: 'TV shows' }
+            ];
+
+            // Builds one import-folder field per media type.
+            //
+            // Separate folders rather than one because Jellyfin libraries are typed: films belong
+            // in a Movies library and episodes in a Shows library, and each expects a different
+            // on-disk layout. Pointing both at the same folder files one of them where nothing
+            // scans it correctly. Leaving a type blank simply disables importing for that type.
+            function renderImportPaths(config) {
+                // A LIST of { Kind, Path } entries, not a map: the server persists configuration
+                // with XmlSerializer, which cannot serialise a dictionary.
+                var entries = (config && config.ImportPaths) || [];
+                var byKind = {};
+                entries.forEach(function (e) { if (e && e.Kind) { byKind[e.Kind] = e.Path || ''; } });
+
+                var host = document.querySelector('#importPaths');
+                host.innerHTML = '';
+
+                IMPORT_MEDIA_KINDS.forEach(function (entry) {
+                    var container = document.createElement('div');
+                    container.className = 'inputContainer';
+
+                    var label = document.createElement('label');
+                    label.className = 'inputLabel';
+                    label.setAttribute('for', 'importPath-' + entry.Kind);
+                    label.textContent = 'Import folder \u2014 ' + entry.Label;
+
+                    var input = document.createElement('input');
+                    input.type = 'text';
+                    input.id = 'importPath-' + entry.Kind;
+                    input.setAttribute('is', 'emby-input');
+                    input.setAttribute('data-kind', entry.Kind);
+                    input.value = byKind[entry.Kind] || '';
+
+                    var hint = document.createElement('div');
+                    hint.className = 'fieldDescription';
+                    hint.textContent = entry.Kind === 'Movie'
+                        ? 'A folder a Movies library scans, e.g. /media/library/Movies.'
+                        : 'A folder a Shows library scans, e.g. /media/library/TV.';
+
+                    container.appendChild(label);
+                    container.appendChild(input);
+                    container.appendChild(hint);
+                    host.appendChild(container);
+                });
+            }
+
             function renderLibraries(config) {
                 var container = document.querySelector('#libraryList');
                 container.innerHTML = '<div class="fieldDescription">Loading libraries&hellip;</div>';
@@ -320,7 +380,7 @@
                         Math.max(1, Math.round((config.CacheLimitBytes || 0) / (1024 * 1024 * 1024))) || 100;
                     document.querySelector('#sweepEnabled').checked = config.EnableNightlyImportSweep !== false;
                     document.querySelector('#importDryRun').checked = !!config.ImportDryRun;
-                    document.querySelector('#importPath').value = config.ImportPath || '';
+                    renderImportPaths(config);
 
                     renderLibraries(config);
                     loadCacheUsage();
@@ -360,7 +420,13 @@
                         (parseInt(document.querySelector('#cacheLimitGb').value, 10) || 100) * 1024 * 1024 * 1024;
                     config.EnableNightlyImportSweep = document.querySelector('#sweepEnabled').checked;
                     config.ImportDryRun = document.querySelector('#importDryRun').checked;
-                    config.ImportPath = document.querySelector('#importPath').value;
+                    config.ImportPaths = [];
+                    document.querySelectorAll('#importPaths input[data-kind]').forEach(function (input) {
+                        config.ImportPaths.push({
+                            Kind: input.getAttribute('data-kind'),
+                            Path: input.value
+                        });
+                    });
 
                     return apiClient().updatePluginConfiguration(pluginId, config).then(function () {
                         showMessage('Saved.', false);

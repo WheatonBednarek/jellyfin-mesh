@@ -100,7 +100,7 @@ public class PlaybackStopWatcher : IHostedService, IDisposable
         try
         {
             var configuration = Plugin.Instance?.Configuration;
-            if (configuration is null || string.IsNullOrWhiteSpace(configuration.ImportPath))
+            if (configuration is null || !configuration.HasAnyImportPath)
             {
                 return;
             }
