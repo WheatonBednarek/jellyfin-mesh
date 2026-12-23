@@ -12,6 +12,7 @@ using Jellyfin.Plugin.P2PShare.Storage;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Drawing;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Entities;
 using MediaBrowser.Controller.Persistence;
 using Microsoft.Extensions.Logging;
 
@@ -174,12 +175,21 @@ public sealed class ShareService
             ImageTags = BuildImageTags(item)
         };
 
-        if (item is MediaBrowser.Controller.Entities.TV.Episode episode)
-        {
-            manifestItem.SeriesName = episode.SeriesName;
-            manifestItem.ParentIndexNumber = episode.ParentIndexNumber;
-            manifestItem.IndexNumber = episode.IndexNumber;
-        }
+          if (item is MediaBrowser.Controller.Entities.TV.Episode episode)
+          {
+              manifestItem.SeriesName = episode.SeriesName;
+              manifestItem.ParentIndexNumber = episode.ParentIndexNumber;
+              manifestItem.IndexNumber = episode.IndexNumber;
+
+              // Series and season identity, plus their artwork tags.
+              //
+              // Jellyfin keeps a show's poster on the Series entity and a season's on the Season
+              // entity; an individual episode usually has neither. The receiving side groups
+              // episodes into synthetic series and season folders, so without these fields those
+              // folders have nothing to render and appear blank. Carrying the parent ids lets it
+              // address the peer's own artwork through the existing image proxy.
+              PopulateSeriesIdentity(episode, manifestItem);
+          }
 
         // Cast and crew, so the peer's detail page has credits like a normal library item.
         manifestItem.People = BuildPeople(item);
@@ -296,6 +306,113 @@ public sealed class ShareService
     /// (Emby.Server.Implementations/Dto/DtoService.cs:865). Deriving the tag by hand would drift
     /// from what the image endpoint expects, and a mismatched tag is served as a 404.
     /// </remarks>
+    /// <summary>
+    /// Copies a series' and season's identity and artwork tags onto an episode's manifest entry.
+    /// </summary>
+    /// <param name="episode">The episode being published.</param>
+    /// <param name="manifestItem">The entry being built.</param>
+    /// <remarks>
+    /// <para>
+    /// Walks the episode's parent chain rather than trusting <c>SeriesId</c>/<c>SeasonId</c> on the
+    /// episode alone. Jellyfin populates those on a fully scanned item, but a library mid-scan or an
+    /// item resolved through a channel can have the names without the ids, and a wrong or missing id
+    /// here means the peer's series folder renders no artwork.
+    /// </para>
+    /// <para>
+    /// Everything is best effort. Artwork is decoration: a failure to resolve a parent must never
+    /// drop the episode from the manifest, which would make a playable item disappear.
+    /// </para>
+    /// </remarks>
+    private void PopulateSeriesIdentity(
+        MediaBrowser.Controller.Entities.TV.Episode episode,
+        ManifestItem manifestItem)
+    {
+        try
+        {
+            var series = ResolveParent<MediaBrowser.Controller.Entities.TV.Series>(episode, episode.SeriesId);
+            if (series is not null)
+            {
+                manifestItem.SeriesId = series.Id.ToString("N", CultureInfo.InvariantCulture);
+                manifestItem.SeriesImageTag = FirstImageTag(series, ImageType.Primary);
+            }
+
+            var season = ResolveParent<MediaBrowser.Controller.Entities.TV.Season>(episode, episode.SeasonId);
+            if (season is not null)
+            {
+                manifestItem.SeasonId = season.Id.ToString("N", CultureInfo.InvariantCulture);
+                manifestItem.SeasonImageTag = FirstImageTag(season, ImageType.Primary);
+            }
+        }
+        catch (Exception ex)
+        {
+            // Never let artwork bookkeeping remove a playable episode from the manifest.
+            _logger.LogDebug(ex, "Could not resolve series identity for {Episode}", episode.Name);
+        }
+    }
+
+    /// <summary>
+    /// Resolves a parent entity by id, falling back to the library lookup.
+    /// </summary>
+    /// <typeparam name="T">The expected parent type.</typeparam>
+    /// <param name="episode">The episode.</param>
+    /// <param name="parentId">The id recorded on the episode, which may be empty.</param>
+    /// <returns>The parent, or null when it cannot be resolved.</returns>
+    private T? ResolveParent<T>(BaseItem episode, Guid parentId)
+        where T : BaseItem
+    {
+        if (parentId != Guid.Empty && _libraryManager.GetItemById(parentId) is T direct)
+        {
+            return direct;
+        }
+
+        // Fall back to the live parent chain. GetParent() may return the containing folder rather
+        // than the Series or Season, so the chain is walked rather than trusted at one hop.
+        for (var parent = episode.GetParent(); parent is not null; parent = parent.GetParent())
+        {
+            if (parent is T typed)
+            {
+                return typed;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Reads the cache tag for an item's first image of a given type.
+    /// </summary>
+    /// <param name="item">The item holding the image.</param>
+    /// <param name="type">The image type.</param>
+    /// <returns>The tag, or null when the item has no such image.</returns>
+    private string? FirstImageTag(BaseItem item, ImageType type)
+    {
+        if (item.ImageInfos is not { Length: > 0 } images)
+        {
+            return null;
+        }
+
+        foreach (var image in images)
+        {
+            if (image.Type != type)
+            {
+                continue;
+            }
+
+            try
+            {
+                var tag = _imageProcessor.GetImageCacheTag(item, image);
+                return string.IsNullOrEmpty(tag) ? null : tag;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Could not read the {Type} image tag for {Item}", type, item.Name);
+                return null;
+            }
+        }
+
+        return null;
+    }
+
     private Dictionary<string, string> BuildImageTags(BaseItem item)
     {
         var tags = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);

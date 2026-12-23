@@ -105,6 +105,48 @@ public class ManifestItem
     public string? PrimaryImageTag { get; set; }
 
     /// <summary>
+    /// Gets or sets the peer's id for the SERIES this episode belongs to.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Needed so the receiving side can ask the peer for the series' own artwork. Jellyfin keeps a
+    /// show's poster on the Series entity, not on the episodes, so an episode's <see cref="ImageTags"/>
+    /// is usually empty — without this there is nothing to point a folder image at, and the grouped
+    /// series folder renders blank.
+    /// </para>
+    /// <para>
+    /// Empty for anything that is not an episode.
+    /// </para>
+    /// </remarks>
+    public string? SeriesId { get; set; }
+
+    /// <summary>
+    /// Gets or sets the peer's image tag for the series poster.
+    /// </summary>
+    /// <remarks>
+    /// The tag is what makes a cached image URL change when the owner replaces their artwork, so it
+    /// is forwarded to the peer unchanged and included in the URL the client sees.
+    /// </remarks>
+    public string? SeriesImageTag { get; set; }
+
+    /// <summary>
+    /// Gets or sets the peer's id for the SEASON this episode belongs to.
+    /// </summary>
+    /// <remarks>
+    /// Same reasoning as <see cref="SeriesId"/>: season artwork lives on the Season entity, and a
+    /// season folder is otherwise synthetic on the receiving side with no artwork of its own.
+    /// </remarks>
+    public string? SeasonId { get; set; }
+
+    /// <summary>
+    /// Gets or sets the peer's image tag for the season poster.
+    /// </summary>
+    /// <remarks>
+    /// Forwards the owner's tag so a client's cached image is invalidated when they change it.
+    /// </remarks>
+    public string? SeasonImageTag { get; set; }
+
+    /// <summary>
     /// Gets or sets the plot summary.
     /// </summary>
     /// <remarks>

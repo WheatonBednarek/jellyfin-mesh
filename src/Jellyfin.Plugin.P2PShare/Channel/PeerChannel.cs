@@ -52,6 +52,16 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
     /// </summary>
     private const string PeerFolderPrefix = "peer:";
 
+    /// <summary>
+    /// Prefix marking a drill-down into one series inside a peer.
+    /// </summary>
+    private const string SeriesFolderPrefix = "series:";
+
+    /// <summary>
+    /// Prefix marking a drill-down into one season inside a series.
+    /// </summary>
+    private const string SeasonFolderPrefix = "season:";
+
     private readonly ManifestCache _manifestCache;
     private readonly ILibraryManager _libraryManager;
     private readonly IServerApplicationHost _applicationHost;
@@ -168,7 +178,171 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
             return Task.FromResult(BuildItemsForPeer(peerId, configuration, query));
         }
 
+        // Series and season drill-downs.
+        //
+        // The peer is not part of these ids: a series is identified by its name alone, which is all
+        // the manifest publishes. Two peers sharing the same series therefore resolve to one folder,
+        // which is the behaviour wanted — the same show from either source is the same show, and the
+        // episodes beneath it carry their own owner.
+        if (folderId.StartsWith(SeriesFolderPrefix, StringComparison.Ordinal))
+        {
+            var seriesName = folderId[SeriesFolderPrefix.Length..];
+            return Task.FromResult(BuildSeasons(seriesName, configuration, query));
+        }
+
+        if (folderId.StartsWith(SeasonFolderPrefix, StringComparison.Ordinal))
+        {
+            return Task.FromResult(BuildSeasonContents(folderId, configuration, query));
+        }
+
         return Task.FromResult(new ChannelItemResult { Items = Array.Empty<ChannelItemInfo>() });
+    }
+
+    /// <summary>
+    /// Lists the seasons of one series, across every enabled peer.
+    /// </summary>
+    /// <param name="seriesName">The series to list.</param>
+    /// <param name="configuration">Plugin configuration.</param>
+    /// <param name="query">Paging parameters.</param>
+    /// <returns>The season folders for that series.</returns>
+    private ChannelItemResult BuildSeasons(
+        string seriesName,
+        PluginConfiguration configuration,
+        InternalChannelItemQuery query)
+    {
+        var episodes = EpisodesForSeries(configuration, seriesName);
+
+        var seasons = episodes
+            .GroupBy(e => e.Entry.Item.ParentIndexNumber ?? 0)
+            .OrderBy(g => g.Key)
+            .Select(g => new ChannelItemInfo
+            {
+                Id = string.Create(CultureInfo.InvariantCulture, $"{SeasonFolderPrefix}{seriesName}:{g.Key}"),
+                Name = string.Create(CultureInfo.InvariantCulture, $"Season {g.Key}"),
+                Type = ChannelItemType.Folder,
+                FolderType = ChannelFolderType.Season,
+                MediaType = ChannelMediaType.Video,
+                IndexNumber = g.Key,
+
+                // Season artwork, so the drill-down renders the same poster the folder listing does.
+                ImageUrl = g.Select(e => BuildParentImageUrl(e.Entry, ImageKind.Season))
+                    .FirstOrDefault(url => url is not null),
+
+                Overview = g.Count() == 1
+                    ? "1 episode"
+                    : string.Create(CultureInfo.InvariantCulture, $"{g.Count()} episodes")
+            })
+            .ToList();
+
+        return new ChannelItemResult
+        {
+            Items = ApplyPaging(seasons, query),
+            TotalRecordCount = seasons.Count
+        };
+    }
+
+    /// <summary>
+    /// Lists the episodes of one season.
+    /// </summary>
+    /// <param name="folderId">The season folder id, <c>season:&lt;series&gt;:&lt;number&gt;</c>.</param>
+    /// <param name="configuration">Plugin configuration.</param>
+    /// <param name="query">Paging parameters.</param>
+    /// <returns>The episodes in that season.</returns>
+    private ChannelItemResult BuildSeasonContents(
+        string folderId,
+        PluginConfiguration configuration,
+        InternalChannelItemQuery query)
+    {
+        var payload = folderId[SeasonFolderPrefix.Length..];
+
+        // Split from the RIGHT: a series name may itself contain a colon, a season number cannot.
+        var separator = payload.LastIndexOf(':');
+        if (separator <= 0
+            || !int.TryParse(
+                payload[(separator + 1)..],
+                NumberStyles.Integer,
+                CultureInfo.InvariantCulture,
+                out var seasonNumber))
+        {
+            _logger.LogWarning("Malformed season folder id {FolderId}", folderId);
+            return new ChannelItemResult { Items = Array.Empty<ChannelItemInfo>(), TotalRecordCount = 0 };
+        }
+
+        var seriesName = payload[..separator];
+        var episodes = EpisodesForSeries(configuration, seriesName)
+            .Where(e => (e.Entry.Item.ParentIndexNumber ?? 0) == seasonNumber)
+            .OrderBy(e => e.Entry.Item.IndexNumber ?? 0)
+            .ToList();
+
+        var importedPaths = LoadImportedPaths(configuration);
+
+        var items = new List<ChannelItemInfo>();
+        foreach (var (entry, peer) in episodes)
+        {
+            var localMatch = FindLocalMatch(entry.Item, importedPaths);
+
+            // The hide/badge decision is per peer, and a series can span peers, so it is applied
+            // from the entry's OWN owner rather than globally.
+            if (peer.HideOwnedItems && localMatch is not null)
+            {
+                continue;
+            }
+
+            items.Add(ToChannelItem(entry, localMatch, peer.ShowDuplicateBadge));
+        }
+
+        return new ChannelItemResult
+        {
+            Items = ApplyPaging(items, query),
+            TotalRecordCount = items.Count
+        };
+    }
+
+    /// <summary>
+    /// Collects every advertised episode of a series, paired with its owning peer.
+    /// </summary>
+    /// <param name="configuration">Plugin configuration.</param>
+    /// <param name="seriesName">The series name to match.</param>
+    /// <returns>The matching entries and their peer configuration.</returns>
+    private List<(StoredManifestItem Entry, PeerConfig Peer)> EpisodesForSeries(
+        PluginConfiguration configuration,
+        string seriesName)
+    {
+        var results = new List<(StoredManifestItem Entry, PeerConfig Peer)>();
+
+        foreach (var peer in configuration.Peers.Where(p => p.Enabled))
+        {
+            foreach (var entry in _manifestCache.GetItemsForPeer(peer.ResolvePeerId()))
+            {
+                if (IsEpisode(entry.Item)
+                    && string.Equals(SeriesNameOf(entry.Item), seriesName, StringComparison.Ordinal))
+                {
+                    results.Add((entry, peer));
+                }
+            }
+        }
+
+        return results;
+    }
+
+    /// <summary>
+    /// Loads the set of paths this plugin imported, or null when unavailable.
+    /// </summary>
+    /// <param name="configuration">Plugin configuration.</param>
+    /// <returns>The paths, or null.</returns>
+    private HashSet<string>? LoadImportedPaths(PluginConfiguration configuration)
+    {
+        try
+        {
+            return new HashSet<string>(
+                _cacheStore.ListImportedPaths(),
+                OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        }
+        catch (Microsoft.Data.Sqlite.SqliteException ex)
+        {
+            _logger.LogWarning(ex, "Could not list imported paths; already-imported items may still be listed");
+            return null;
+        }
     }
 
     private ChannelItemResult BuildTopLevel(PluginConfiguration configuration, InternalChannelItemQuery query)
@@ -253,26 +427,45 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
             }
         }
 
-        foreach (var entry in stored)
-        {
-            var localMatch = FindLocalMatch(entry.Item, importedPaths);
+          // Episodes are grouped into series and seasons; films are listed directly.
+          //
+          // A flat list puts every episode of every series side by side, which is unusable for a
+          // show with a dozen seasons. Jellyfin has first-class folder types for this, and
+          // ChannelManager maps them onto real Series and Season entities
+          // (ChannelManager.cs:993-994), so the client gets genuine season navigation, correct
+          // numbering and next-episode behaviour rather than a wall of episode names.
+          var episodesBySeries = new Dictionary<string, List<StoredManifestItem>>(StringComparer.Ordinal);
 
-            // An item this plugin already imported counts as OWNED, exactly like media the user
-            // had before pairing. The local copy is a complete, verified, hardlink-free file in
-            // the library, so it plays whether or not the peer is ever reachable again — which is
-            // the whole point of importing. Leaving it in the channel as well would show the same
-            // film twice and invite a second download of bytes already on disk.
-            //
-            // FindLocalMatch reports the imported copy through its ownImport field so the caller
-            // can tell "you already owned this" apart from "we fetched this for you": the first
-            // is a duplicate badge, the second is a completed import.
-            if (hideOwned && localMatch is not null)
-            {
-                continue;
-            }
+          foreach (var entry in stored)
+          {
+              var localMatch = FindLocalMatch(entry.Item, importedPaths);
 
-            items.Add(ToChannelItem(entry, localMatch, showBadge));
-        }
+              // An item this plugin already imported counts as OWNED, exactly like media the user
+              // had before pairing. The local copy is a complete, verified, hardlink-free file in
+              // the library, so it plays whether or not the peer is ever reachable again — which is
+              // the whole point of importing. Leaving it in the channel as well would show the same
+              // film twice and invite a second download of bytes already on disk.
+              if (hideOwned && localMatch is not null)
+              {
+                  continue;
+              }
+
+              if (IsEpisode(entry.Item) && SeriesNameOf(entry.Item) is { } seriesName)
+              {
+                  if (!episodesBySeries.TryGetValue(seriesName, out var bucket))
+                  {
+                      bucket = new List<StoredManifestItem>();
+                      episodesBySeries[seriesName] = bucket;
+                  }
+
+                  bucket.Add(entry);
+                  continue;
+              }
+
+              items.Add(ToChannelItem(entry, localMatch, showBadge));
+          }
+
+          items.AddRange(BuildSeriesFolders(episodesBySeries));
 
         if (supportsFolderType && items.Count == 0)
         {
@@ -284,6 +477,112 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
             Items = ApplyPaging(items, query),
             TotalRecordCount = items.Count
         };
+    }
+
+    /// <summary>
+    /// Determines whether a catalogue entry is an episode.
+    /// </summary>
+    /// <param name="item">The manifest item.</param>
+    /// <returns>True for an episode.</returns>
+    private static bool IsEpisode(ManifestItem item)
+        => string.Equals(item.Kind, "Episode", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Gets the series an episode belongs to.
+    /// </summary>
+    /// <param name="item">The manifest item.</param>
+    /// <returns>The series name, or null when the episode does not name one.</returns>
+    /// <remarks>
+    /// An episode without a series name cannot be grouped, so it falls through to the flat list.
+    /// That keeps a malformed entry visible and playable instead of dropping it.
+    /// </remarks>
+    private static string? SeriesNameOf(ManifestItem item)
+        => string.IsNullOrWhiteSpace(item.SeriesName) ? null : item.SeriesName.Trim();
+
+    /// <summary>
+    /// Builds one folder per series, each containing one folder per season.
+    /// </summary>
+    /// <param name="episodesBySeries">Episodes grouped by series name.</param>
+    /// <returns>Folder items, ordered by series then season.</returns>
+    /// <remarks>
+    /// Only seasons and episodes the peer actually advertises appear. A series missing some
+    /// episodes simply shows the ones it has; nothing is padded with placeholders, so the list
+    /// reflects what is genuinely available to play.
+    /// </remarks>
+    private IEnumerable<ChannelItemInfo> BuildSeriesFolders(
+        Dictionary<string, List<StoredManifestItem>> episodesBySeries)
+    {
+        foreach (var (seriesName, episodes) in episodesBySeries.OrderBy(p => p.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            var seasons = episodes
+                .GroupBy(e => e.Item.ParentIndexNumber ?? 0)
+                .OrderBy(g => g.Key)
+                .ToList();
+
+            var episodeCount = episodes.Count;
+
+            yield return new ChannelItemInfo
+            {
+                // Stable per (series, peer): the name is the only identifier the peer publishes for
+                // a series, and it does not change between syncs. A drifting id here would orphan
+                // the series on every sync and reset watch state on the episodes beneath it.
+                Id = string.Concat(SeriesFolderPrefix, seriesName),
+                Name = seriesName,
+                Type = ChannelItemType.Folder,
+                FolderType = ChannelFolderType.Series,
+
+                // Series and Season are video concepts; Jellyfin's own television entities carry
+                // no audio media type.
+                MediaType = ChannelMediaType.Video,
+                Overview = episodeCount == 1
+                    ? "1 episode"
+                    : string.Create(CultureInfo.InvariantCulture, $"{episodeCount} episodes"),
+
+                  // Surfaced so the client can label the folder without inspecting its children.
+                  ProductionYear = episodes
+                      .Where(e => e.Item.ProductionYear.HasValue)
+                      .Select(e => e.Item.ProductionYear)
+                      .OrderBy(y => y)
+                      .FirstOrDefault(),
+
+                  // The peer's own series poster, proxied locally.
+                  //
+                  // An episode normally carries no artwork of its own: Jellyfin keeps a show's
+                  // poster on the Series entity, so the URL is built from whichever episode in the
+                  // group advertises a series id and tag. They all describe the same show, so the
+                  // first non-null wins.
+                  ImageUrl = episodes
+                      .Select(e => BuildParentImageUrl(e, ImageKind.Series))
+                      .FirstOrDefault(url => url is not null)
+              };
+
+            foreach (var season in seasons)
+            {
+                var ordered = season.OrderBy(e => e.Item.IndexNumber ?? 0).ToList();
+
+                yield return new ChannelItemInfo
+                {
+                    Id = string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"{SeasonFolderPrefix}{seriesName}:{season.Key}"),
+                    Name = string.Create(CultureInfo.InvariantCulture, $"Season {season.Key}"),
+                      Type = ChannelItemType.Folder,
+                      FolderType = ChannelFolderType.Season,
+                      MediaType = ChannelMediaType.Video,
+                      IndexNumber = season.Key,
+
+                      // The peer's own season poster, proxied locally. Same reasoning as the series
+                      // folder: a season entity holds the artwork, not the episode.
+                      ImageUrl = ordered
+                          .Select(e => BuildParentImageUrl(e, ImageKind.Season))
+                          .FirstOrDefault(url => url is not null),
+
+                      Overview = ordered.Count == 1
+                          ? "1 episode"
+                          : string.Create(CultureInfo.InvariantCulture, $"{ordered.Count} episodes")
+                };
+            }
+        }
     }
 
     private ChannelItemInfo ToChannelItem(StoredManifestItem entry, BaseItem? localMatch, bool showBadge)
@@ -472,6 +771,71 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
 
         // 16 hex chars is ample to distinguish revisions without making the URL unwieldy.
         return string.Concat(cacheKey, "-", Convert.ToHexStringLower(digest)[..16]);
+    }
+
+    /// <summary>
+    /// Which parent entity an image belongs to.
+    /// </summary>
+    /// <remarks>
+    /// Jellyfin keeps a show's poster on the Series and a season's on the Season, so an episode's own
+    /// image tags are usually empty. A grouped folder has no peer item of its own, so its artwork is
+    /// fetched from the parent entity that does hold it.
+    /// </remarks>
+    private enum ImageKind
+    {
+        /// <summary>The Series entity.</summary>
+        Series,
+
+        /// <summary>The Season entity.</summary>
+        Season
+    }
+
+    /// <summary>
+    /// Builds a proxied image URL for an episode's series or season artwork.
+    /// </summary>
+    /// <param name="entry">The episode's catalogue entry.</param>
+    /// <param name="kind">Which parent to take the artwork from.</param>
+    /// <returns>An absolute image URL, or null when the peer published no such artwork.</returns>
+    /// <remarks>
+    /// <para>
+    /// Reuses the existing per-item image proxy by addressing the PARENT's id, so no new route or
+    /// token format is needed: the proxy already accepts any peer item id and validates the token
+    /// against it.
+    /// </para>
+    /// <para>
+    /// Null whenever the peer advertised no artwork for that parent. That is the common case for a
+    /// library whose shows were never scraped, and returning null lets the client fall back to its
+    /// own placeholder rather than rendering a broken image.
+    /// </para>
+    /// </remarks>
+    private string? BuildParentImageUrl(StoredManifestItem entry, ImageKind kind)
+    {
+        var item = entry.Item;
+
+        var (parentId, tag) = kind switch
+        {
+            ImageKind.Series => (item.SeriesId, item.SeriesImageTag),
+            _ => (item.SeasonId, item.SeasonImageTag)
+        };
+
+        if (string.IsNullOrEmpty(parentId) || string.IsNullOrEmpty(tag))
+        {
+            return null;
+        }
+
+        var peer = Plugin.Instance?.Configuration.Peers.FirstOrDefault(
+            p => string.Equals(p.ResolvePeerId(), entry.PeerServerId, StringComparison.Ordinal));
+
+        if (peer is null || string.IsNullOrWhiteSpace(peer.BaseUrl))
+        {
+            return null;
+        }
+
+        // Absolute, for the same reason the item image URL must be: ChannelManager stores ImageUrl
+        // via SetImagePath, which treats a non-http value as a local file and silently renders none.
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"{_applicationHost.GetApiUrlForLocalAccess()}/P2PShare/Image/{entry.PeerServerId}/{Uri.EscapeDataString(parentId)}?type=Primary&tag={Uri.EscapeDataString(tag)}&streamToken={Uri.EscapeDataString(_streamTokens.IssueImage(entry.PeerServerId, parentId, "Primary", tag))}");
     }
 
     private string? BuildImageUrl(StoredManifestItem entry, string imageType)
