@@ -7,7 +7,7 @@ namespace Jellyfin.Plugin.P2PShare.Manifest;
 /// One item a peer is willing to serve, as advertised in its daily manifest.
 /// </summary>
 /// <remarks>
-/// HANDOFF §5: the manifest is one of the two genuinely new endpoints. It exists because a
+/// design-decisions §4: the manifest is one of the two genuinely new endpoints. It exists because a
 /// single round trip plus a stable schema beats paging <c>GET /Items</c>, and because
 /// <c>/Items</c> does not expose a content identity.
 /// </remarks>
@@ -29,13 +29,13 @@ public class ManifestItem
     public int? ProductionYear { get; set; }
 
     /// <summary>
-    /// Gets or sets the run time in ticks. Drives the seek bar (HANDOFF §4.1).
+    /// Gets or sets the run time in ticks. Drives the seek bar (design-decisions §3.1).
     /// </summary>
     public long? RunTimeTicks { get; set; }
 
     /// <summary>
     /// Gets or sets the container, e.g. <c>mkv</c>. Matched against the client profile
-    /// (HANDOFF §4.1).
+    /// (design-decisions §3.1).
     /// </summary>
     public string Container { get; set; } = string.Empty;
 
@@ -46,13 +46,13 @@ public class ManifestItem
 
     /// <summary>
     /// Gets or sets the overall bitrate. Must always be populated: Jellyfin substitutes
-    /// 40 Mbps when absent, causing an unintended transcode (HANDOFF §4.1).
+    /// 40 Mbps when absent, causing an unintended transcode (design-decisions §3.1).
     /// </summary>
     public long? Bitrate { get; set; }
 
     /// <summary>
     /// Gets or sets the media streams, so the local server can decide direct-play vs
-    /// transcode without probing the peer (HANDOFF §4.1).
+    /// transcode without probing the peer (design-decisions §3.1).
     /// </summary>
     public System.Collections.Generic.List<ManifestStream> MediaStreams { get; set; } = new();
 
@@ -86,7 +86,7 @@ public class ManifestItem
     /// Gets or sets the content identity.
     /// </summary>
     /// <remarks>
-    /// HANDOFF §8: Jellyfin stores no file hash, so this is a cheap identity proxy
+    /// design-decisions §7: Jellyfin stores no file hash, so this is a cheap identity proxy
     /// (size + relative path + mtime) used to key the manifest and dedupe across peers.
     /// A real sha256 is computed only when bytes are actually downloaded, and replaces this
     /// value as the cache key at that point.
@@ -233,7 +233,7 @@ public class ManifestStream
 {
     /// <summary>
     /// Gets or sets the stream index. Must be a real index: <c>-1</c> reads as "unprobed"
-    /// and triggers a metadata refresh (HANDOFF §4.1).
+    /// and triggers a metadata refresh (design-decisions §3.1).
     /// </summary>
     public int Index { get; set; }
 
@@ -291,7 +291,7 @@ public class ManifestStream
     /// Gets or sets a value indicating whether the subtitle stream is external.
     /// </summary>
     /// <remarks>
-    /// HANDOFF §6 / §2: embedded subtitles only. Sidecar streams are advertised as absent
+    /// design-decisions §5 / §2: embedded subtitles only. Sidecar streams are advertised as absent
     /// because the blob route deliberately does not serve separate subtitle files.
     /// </remarks>
     public bool IsExternal { get; set; }

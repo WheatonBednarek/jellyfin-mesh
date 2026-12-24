@@ -38,7 +38,7 @@ public sealed class PeerClient : IDisposable
     /// Gets the peer's API key header value.
     /// </summary>
     /// <remarks>
-    /// HANDOFF §4.6: API keys are unconditionally administrators, so this is a *user token*,
+    /// design-decisions §3.5: API keys are unconditionally administrators, so this is a *user token*,
     /// never an API key.
     /// </remarks>
     public string? AccessToken => string.IsNullOrEmpty(Config.AccessToken) ? null : Config.AccessToken;

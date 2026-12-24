@@ -10,7 +10,7 @@ namespace Jellyfin.Plugin.P2PShare.Cache;
 /// </summary>
 /// <remarks>
 /// <para>
-/// HANDOFF §4.2: the headers this plugin emits are relayed verbatim by Jellyfin, so a lying
+/// design-decisions §3.2: the headers this plugin emits are relayed verbatim by Jellyfin, so a lying
 /// Content-Length or Content-Range breaks seeking for the peer's user.
 /// </para>
 /// <para>

@@ -26,12 +26,12 @@ namespace Jellyfin.Plugin.P2PShare.Channel;
 /// </summary>
 /// <remarks>
 /// <para>
-/// HANDOFF §3 decision 1: remote items surface via <see cref="IChannel"/>, not virtual library
+/// design-decisions §2 decision 1: remote items surface via <see cref="IChannel"/>, not virtual library
 /// items, so peer state never enters the local library database and a departed peer leaves no
 /// orphaned rows.
 /// </para>
 /// <para>
-/// HANDOFF §7: the word "channel" never appears in the UI. <see cref="Name"/> renders as
+/// design-decisions §6: the word "channel" never appears in the UI. <see cref="Name"/> renders as
 /// "Alice's Library".
 /// </para>
 /// </remarks>
@@ -632,7 +632,7 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
             },
 
             // Metadata is relayed from the owner rather than re-scraped locally, so the peer's
-            // item keeps the identity it was matched with (HANDOFF §6.4 relies on those ids too).
+            // item keeps the identity it was matched with (design-decisions §5.4 relies on those ids too).
             Overview = overview,
             ProductionYear = item.ProductionYear,
             PremiereDate = item.PremiereDate,
@@ -1075,7 +1075,7 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
 
     /// <inheritdoc />
     /// <remarks>
-    /// HANDOFF §4.1: every decision that governs whether playback direct-plays or transcodes is
+    /// design-decisions §3.1: every decision that governs whether playback direct-plays or transcodes is
     /// set here, and the values must be truthful. <c>IsRemote</c> in particular must be
     /// <c>false</c>: when true, Jellyfin may hard-disable direct play and direct stream, and
     /// audio can 302-redirect straight to the raw peer URL, bypassing the cache entirely.

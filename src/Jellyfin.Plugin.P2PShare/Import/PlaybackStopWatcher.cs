@@ -17,7 +17,7 @@ namespace Jellyfin.Plugin.P2PShare.Import;
 /// </summary>
 /// <remarks>
 /// <para>
-/// HANDOFF §6.3: this fires when the <em>user</em> stops, which is not necessarily when the
+/// design-decisions §5.3: this fires when the <em>user</em> stops, which is not necessarily when the
 /// download finished, so it is treated as "check now", not "move now" — hence the grace period.
 /// It is a latency optimisation only; the nightly sweep is what guarantees correctness.
 /// </para>

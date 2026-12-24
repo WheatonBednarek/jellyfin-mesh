@@ -14,7 +14,7 @@ namespace Jellyfin.Plugin.P2PShare.Manifest;
 /// Pulls manifests from peers.
 /// </summary>
 /// <remarks>
-/// HANDOFF §12: an unreachable peer must not fail the run. Each peer is attempted
+/// design-decisions §10: an unreachable peer must not fail the run. Each peer is attempted
 /// independently and failures are recorded rather than thrown.
 /// </remarks>
 public sealed class ManifestService
@@ -122,7 +122,7 @@ public sealed class ManifestService
             return false;
         }
 
-        // Tokens never expire, so only authenticate when we have none (HANDOFF §4.6).
+        // Tokens never expire, so only authenticate when we have none (design-decisions §3.5).
         if (string.IsNullOrEmpty(peer.AccessToken))
         {
             if (!await _authenticator.AuthenticateAsync(peer, cancellationToken).ConfigureAwait(false))
@@ -227,7 +227,7 @@ public sealed class ManifestService
     {
         if (!string.IsNullOrEmpty(peer.AccessToken))
         {
-            // A user token, never an API key (HANDOFF §4.6).
+            // A user token, never an API key (design-decisions §3.5).
             request.Headers.TryAddWithoutValidation("Authorization", "MediaBrowser Token=\"" + peer.AccessToken + "\"");
         }
     }

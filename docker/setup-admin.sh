@@ -52,7 +52,7 @@ setup_one() {
         echo "  [$name] WARNING: unexpected status; response was: $(head -c 200 /tmp/p2p-user.out)"
     fi
 
-    # 2. Allow remote access, which an off-LAN peer requires (HANDOFF §4.6).
+    # 2. Allow remote access, which an off-LAN peer requires (design-decisions §3.5).
     code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$base/Startup/RemoteAccess" \
         -H "Authorization: $AUTH" -H 'Content-Type: application/json' \
         -d '{"EnableRemoteAccess":true,"EnableAutomaticPortMapping":false}')

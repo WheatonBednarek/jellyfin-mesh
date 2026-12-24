@@ -14,7 +14,7 @@ namespace Jellyfin.Plugin.P2PShare.Tests;
 /// Tests the concurrent-reader coordinator.
 /// </summary>
 /// <remarks>
-/// HANDOFF §8 ranks this the highest risk in the project: two independent consumers (a
+/// design-decisions §7 ranks this the highest risk in the project: two independent consumers (a
 /// direct-play relay and ffmpeg) may read the same growing cache file at once, non-linearly.
 /// A wrong answer here is silent corruption, so these tests assert the actual bytes read.
 /// </remarks>
@@ -177,7 +177,7 @@ public class CacheEntryHandleTests : IDisposable
     [Fact]
     public async Task ConcurrentReaders_DoNotCorruptOrDuplicateWrites()
     {
-        // This is the core HANDOFF §8 scenario: several readers racing on one growing file,
+        // This is the core design-decisions §7 scenario: several readers racing on one growing file,
         // as a direct-play relay and ffmpeg would.
         const int total = 300_000;
         var content = MakeContent(total);
@@ -333,7 +333,7 @@ public class CacheEntryHandleTests : IDisposable
         };
 
         // Asking for more than the peer will give must terminate with a clear error rather than
-        // spin forever (HANDOFF §8: fail fast and clearly, never hang the player).
+        // spin forever (design-decisions §7: fail fast and clearly, never hang the player).
         await Assert.ThrowsAsync<IOException>(
             () => handle.EnsureExtentAsync(100_000, fetch, TestContext.Current.CancellationToken));
 
@@ -392,7 +392,7 @@ public class CacheEntryHandleTests : IDisposable
     [Fact]
     public async Task ActiveReaders_TrackedForEvictionSafety()
     {
-        // HANDOFF §6.2: never evict while a stream is open. The count is what makes that
+        // design-decisions §5.2: never evict while a stream is open. The count is what makes that
         // decision possible.
         await using var handle = new CacheEntryHandle("k", _partPath);
         await File.WriteAllBytesAsync(_partPath, MakeContent(100), TestContext.Current.CancellationToken);

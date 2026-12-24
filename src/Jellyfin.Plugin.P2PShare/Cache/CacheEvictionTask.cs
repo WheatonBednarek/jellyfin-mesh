@@ -14,7 +14,7 @@ namespace Jellyfin.Plugin.P2PShare.Cache;
 /// Nightly task that keeps the cache under its configured ceiling.
 /// </summary>
 /// <remarks>
-/// HANDOFF §6.2: LRU by last-played, never evicting a pinned item, an imported item, or anything
+/// design-decisions §5.2: LRU by last-played, never evicting a pinned item, an imported item, or anything
 /// currently being read. This runs after the import sweep so that items which just became
 /// imported are already exempt when eviction considers them.
 /// </remarks>

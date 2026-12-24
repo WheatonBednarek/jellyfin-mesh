@@ -25,7 +25,7 @@ public sealed class EvictionResult
     /// <remarks>
     /// This is the measured size of the files that were deleted, not the size the database
     /// believed they had. An imported entry can be hardlinked, in which case only the last link
-    /// frees space (HANDOFF §6.3) — the eviction rules forbid that case, but the number here is
+    /// frees space (design-decisions §5.3) — the eviction rules forbid that case, but the number here is
     /// still measured rather than assumed.
     /// </remarks>
     public long BytesReclaimed { get; set; }
@@ -51,7 +51,7 @@ public sealed class EvictionResult
     /// <remarks>
     /// An empty list alongside a still-oversized cache means every remaining entry is pinned,
     /// imported, or being read right now — the honest answer is that the limit cannot be met
-    /// without violating a rule from HANDOFF §6.2, so the pass stops and says so.
+    /// without violating a rule from design-decisions §5.2, so the pass stops and says so.
     /// </remarks>
     public List<string> SkippedKeys { get; } = new();
 
@@ -71,14 +71,14 @@ public sealed class EvictionResult
 /// </summary>
 /// <remarks>
 /// <para>
-/// HANDOFF §6.2: LRU by last-played, a configurable ceiling, pinning supported, and — the rules
+/// design-decisions §5.2: LRU by last-played, a configurable ceiling, pinning supported, and — the rules
 /// that matter more than the ordering — <b>never evict while a stream is open, and never evict an
 /// imported item</b>.
 /// </para>
 /// <para>
 /// Ordering comes from <c>cache_entry.last_played_at</c> ascending: the oldest play goes first,
 /// and an entry that has never been played sorts oldest of all. Entries are only ever evicted as
-/// whole files, never truncated, because the cache is served by byte range (HANDOFF §6.1) and a
+/// whole files, never truncated, because the cache is served by byte range (design-decisions §5.1) and a
 /// shortened file silently invalidates every offset a reader already holds.
 /// </para>
 /// </remarks>
@@ -152,7 +152,7 @@ public sealed class CacheEvictor
                 break;
             }
 
-            // HANDOFF §6.2: eviction and promotion are mutually exclusive. Holding the key's gate
+            // design-decisions §5.2: eviction and promotion are mutually exclusive. Holding the key's gate
             // stops CacheVerifier renaming a finished download into place underneath us.
             using (await _cacheStore.AcquireKeyGateAsync(record.CacheKey).ConfigureAwait(false))
             {
@@ -222,7 +222,7 @@ public sealed class CacheEvictor
     private bool CanEvict(CacheEntryRecord record, out string reason)
     {
         // Defence in depth: ListEvictableRecords already filters these, but the rules are
-        // load-bearing enough (HANDOFF §6.2) to be asserted at the point of deletion too.
+        // load-bearing enough (design-decisions §5.2) to be asserted at the point of deletion too.
         if (record.Pinned)
         {
             reason = "pinned";
@@ -231,7 +231,7 @@ public sealed class CacheEvictor
 
         if (record.Imported)
         {
-            // HANDOFF §6.2/§6.3: imported items are permanently exempt.
+            // design-decisions §5.2/§6.3: imported items are permanently exempt.
             //
             // This also protects the library copy. A completed entry is published straight into
             // the library, so its FinalPath is a real library file rather than a name inside the
@@ -243,7 +243,7 @@ public sealed class CacheEvictor
 
         if (record.State is not (CacheEntryState.Complete or CacheEntryState.Corrupt))
         {
-            // HANDOFF §6.2: a partial file is still being downloaded. Deleting it under a running
+            // design-decisions §5.2: a partial file is still being downloaded. Deleting it under a running
             // stream would truncate a file a reader holds open — the §8 high-risk failure.
             reason = string.Create(
                 CultureInfo.InvariantCulture,
@@ -251,7 +251,7 @@ public sealed class CacheEvictor
             return false;
         }
 
-        // HANDOFF §6.2: never evict while a stream is open. A reader registered on the handle, or
+        // design-decisions §5.2: never evict while a stream is open. A reader registered on the handle, or
         // a shared writer stream held for an in-progress download, both forbid deletion.
         var handle = _cacheStore.GetLiveHandle(record.CacheKey);
         if (handle is not null)
@@ -282,7 +282,7 @@ public sealed class CacheEvictor
     /// <param name="cacheDirectory">The resolved cache directory.</param>
     /// <returns>Bytes reclaimed, or -1 when the entry was left in place.</returns>
     /// <remarks>
-    /// HANDOFF §6.1/§6.2: the cache is served over byte range, so an entry is removed in full or
+    /// design-decisions §5.1/§6.2: the cache is served over byte range, so an entry is removed in full or
     /// not at all. Both names a completed entry can carry are unlinked — see
     /// <c>CacheVerifier.PromoteAsync</c>, which may legitimately leave the part name as the final
     /// path when a reader blocks the rename on Windows.

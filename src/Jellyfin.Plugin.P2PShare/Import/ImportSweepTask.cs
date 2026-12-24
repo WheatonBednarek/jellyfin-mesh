@@ -13,7 +13,7 @@ namespace Jellyfin.Plugin.P2PShare.Import;
 /// Nightly sweep that imports completed cache files into the real library.
 /// </summary>
 /// <remarks>
-/// HANDOFF §6.3: this alone is correct. It catches everything the stop event misses —
+/// design-decisions §5.3: this alone is correct. It catches everything the stop event misses —
 /// abandoned downloads, completes after the user left, and server restarts.
 /// </remarks>
 public class ImportSweepTask : IScheduledTask

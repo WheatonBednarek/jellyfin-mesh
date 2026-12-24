@@ -13,7 +13,7 @@ namespace Jellyfin.Plugin.P2PShare.Peers;
 /// Authenticates against peers and caches the resulting tokens.
 /// </summary>
 /// <remarks>
-/// HANDOFF §4.6 / §11: auth is a dedicated non-admin Jellyfin user account per peer, via
+/// design-decisions §3.5 / §11: auth is a dedicated non-admin Jellyfin user account per peer, via
 /// <c>POST /Users/AuthenticateByName</c>. Tokens never expire, so a successful exchange is
 /// cached in <c>peers.json</c> and reused indefinitely.
 /// </remarks>
@@ -59,7 +59,7 @@ public sealed class PeerAuthenticator
 
         // Derive the device id when it is not set, rather than refusing to authenticate.
         //
-        // HANDOFF §4.6 requires a STABLE, DISTINCT device id per peer relationship: Jellyfin issues
+        // design-decisions §3.5 requires a STABLE, DISTINCT device id per peer relationship: Jellyfin issues
         // one token per (UserId, DeviceId), so a shared constant makes two instances evict each
         // other's sessions. PeerAccessValidator.BuildDeviceId already produces exactly the right
         // value — p2pshare-<ourServerId>-<peerServerId> — but nothing ever called it, and the
@@ -146,7 +146,7 @@ public sealed class PeerAuthenticator
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
         {
-            // A peer being unreachable must not fail the whole run (HANDOFF §12).
+            // A peer being unreachable must not fail the whole run (design-decisions §10).
             _logger.LogWarning(ex, "Could not reach peer {Peer} for authentication", Describe(config));
             return false;
         }

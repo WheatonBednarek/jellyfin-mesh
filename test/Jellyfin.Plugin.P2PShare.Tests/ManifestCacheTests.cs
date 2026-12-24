@@ -259,7 +259,7 @@ public class ManifestCacheTests : IDisposable
     /// An item that disappears from the manifest is retained, not deleted.
     /// </summary>
     /// <remarks>
-    /// HANDOFF §6.2: a vanished item is stale, not gone, so a completed cache file keeps working
+    /// design-decisions §5.2: a vanished item is stale, not gone, so a completed cache file keeps working
     /// even if the peer never returns.
     /// </remarks>
     [Fact]

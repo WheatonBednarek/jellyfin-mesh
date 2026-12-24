@@ -21,7 +21,7 @@ namespace Jellyfin.Plugin.P2PShare.Api;
 /// </summary>
 /// <remarks>
 /// <para>
-/// HANDOFF §5: this route cannot be replaced by <c>/Videos/{id}/stream</c>. That endpoint
+/// design-decisions §4: this route cannot be replaced by <c>/Videos/{id}/stream</c>. That endpoint
 /// resolves the item through the owner's library and runs bytes through Jellyfin's own pipeline,
 /// so you inherit the owner's transcode decisions (and remux is disabled, so you may get a full
 /// re-encode rather than the original file), you cannot request an arbitrary byte range of the
@@ -110,7 +110,7 @@ public class PeerBlobController : ControllerBase
         }
 
         // Defence in depth. Jellyfin already enforces UserPolicy.EnabledFolders server-side
-        // (HANDOFF §4.6), but a plugin route that bypasses that check on a guessable id would be
+        // (design-decisions §3.5), but a plugin route that bypasses that check on a guessable id would be
         // a disclosure bug, so verify the item is genuinely inside a shared library.
         if (!IsInSharedLibrary(item))
         {
@@ -137,7 +137,7 @@ public class PeerBlobController : ControllerBase
         Response.RegisterForDispose(lease);
 
         // A real, complete file: PhysicalFileResult computes ranges against the on-disk length,
-        // which is exactly correct here (HANDOFF §4.2 — the growing-file caveat applies to the
+        // which is exactly correct here (design-decisions §3.2 — the growing-file caveat applies to the
         // *cache proxy*, not to a finished source file).
         return new PhysicalFileResult(path, contentType) { EnableRangeProcessing = true };
     }

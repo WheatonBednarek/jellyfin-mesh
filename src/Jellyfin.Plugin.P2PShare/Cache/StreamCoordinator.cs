@@ -19,7 +19,7 @@ namespace Jellyfin.Plugin.P2PShare.Cache;
 /// </summary>
 /// <remarks>
 /// <para>
-/// HANDOFF §4.2 / §4.3: this is the heart of the project. Jellyfin will not serve a growing
+/// design-decisions §3.2 / §4.3: this is the heart of the project. Jellyfin will not serve a growing
 /// file (<c>PhysicalFileResult</c> trusts the on-disk length; <c>ProgressiveFileStream</c>
 /// cannot seek), and two independent consumers — a direct-play relay and ffmpeg — may read the
 /// same cache key concurrently, non-linearly.
@@ -235,7 +235,7 @@ public sealed class StreamCoordinator
     /// <param name="item">The manifest item.</param>
     /// <returns>A task.</returns>
     /// <remarks>
-    /// HANDOFF §6.2: the <c>.part</c> file's length IS the contiguous extent, so resumability
+    /// design-decisions §5.2: the <c>.part</c> file's length IS the contiguous extent, so resumability
     /// needs no separate index — but the row must still exist, or nothing downstream (completion,
     /// eviction, import, restart recovery) can see the entry at all.
     /// </remarks>
@@ -301,7 +301,7 @@ public sealed class StreamCoordinator
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>A task.</returns>
     /// <remarks>
-    /// HANDOFF §6.2: <c>.part</c> becomes the final name only after the hash verifies. A failure
+    /// design-decisions §5.2: <c>.part</c> becomes the final name only after the hash verifies. A failure
     /// here must never break playback of bytes that are already correct on disk, so every failure
     /// is logged and swallowed — the nightly sweep will retry.
     /// </remarks>

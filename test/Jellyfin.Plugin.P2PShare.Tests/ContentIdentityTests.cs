@@ -10,7 +10,7 @@ namespace Jellyfin.Plugin.P2PShare.Tests;
 /// Tests for the cheap content-identity signature.
 /// </summary>
 /// <remarks>
-/// HANDOFF §8: the manifest carries a size+path+mtime signature rather than a real sha256, to
+/// design-decisions §7: the manifest carries a size+path+mtime signature rather than a real sha256, to
 /// avoid reading every shared file. It still has to be stable and collision-resistant enough to
 /// key the manifest, so its properties are pinned here.
 /// </remarks>
@@ -91,7 +91,7 @@ public class ContentIdentityTests
 /// Tests for import path generation.
 /// </summary>
 /// <remarks>
-/// HANDOFF §6.3 calls naming "the messy part": correct scraping depends on Jellyfin's
+/// design-decisions §5.3 calls naming "the messy part": correct scraping depends on Jellyfin's
 /// conventions, so the generated shapes are asserted explicitly.
 /// </remarks>
 public class ImportPlannerTests

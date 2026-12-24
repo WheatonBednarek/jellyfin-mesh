@@ -3,10 +3,11 @@
 #
 # Usage: ./docker/configure-peers.sh
 #
-# Media layout: both instances mount the SAME host folder (the gift/ directory). Alice takes the
-# Mad Max trilogy, Bob takes the other three, and each grants only their own library to the peer.
-# That asymmetry is the point: it proves each side sees exactly what it was granted and nothing
-# more, which is the security property the whole design rests on (HANDOFF §4.6, §11).
+# Media layout: each instance mounts its own host folder (docker/media/alice and
+# docker/media/bob). Alice takes the Mad Max trilogy, Bob takes the other three, and each grants
+# only their own library to the peer. That asymmetry is the point: it proves each side sees
+# exactly what it was granted and nothing more, which is the security property the whole design
+# rests on (design-decisions §3.5, §11).
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
@@ -90,7 +91,7 @@ create_library "$ALICE" "$AT" "Movies" "/media/alice"
 create_library "$BOB"   "$BT" "Movies" "/media/bob"
 
 # ---------------------------------------------------------------------------------------------
-# 2. Create the peer account on each side, exactly as HANDOFF §11 prescribes.
+# 2. Create the peer account on each side, exactly as design-decisions §9 prescribes.
 # ---------------------------------------------------------------------------------------------
 create_peer_user() {
     local base=$1 token=$2 username=$3
@@ -203,7 +204,7 @@ d = json.load(sys.stdin)
 p = d.get("Policy", {})
 library = sys.argv[1]
 p["IsAdministrator"]            = False
-p["EnableAllFolders"]           = False          # CRITICAL: the default is True (HANDOFF §4.6)
+p["EnableAllFolders"]           = False          # CRITICAL: the default is True (design-decisions §3.5)
 p["EnabledFolders"]             = [library]
 p["EnableRemoteAccess"]         = True           # required for an off-LAN peer
 p["EnableContentDownloading"]   = False
@@ -213,12 +214,12 @@ p["EnableSubtitleManagement"]   = False
 p["EnableLiveTvAccess"]         = False
 p["EnableSyncTranscoding"]      = False
 p["EnableMediaConversion"]      = False
-# NOTE: HANDOFF section 11 lists EnableAllDevices False with a specific EnabledDevices list.
+# NOTE: design-decisions §9 lists EnableAllDevices False with a specific EnabledDevices list.
 # Taken literally on a fresh pairing that is a deadlock: the peer device id is only learned when
 # it first authenticates, but the policy already refuses every device, so it never gets that far.
 # Jellyfin reports "User is not allowed access from this device" AFTER the password is accepted,
 # which reads like a credential problem. Allow all devices; the library grant is the real
-# boundary per HANDOFF section 4.6.
+# boundary per design-decisions §3.5.
 p["EnableAllDevices"]           = True
 p["EnabledDevices"]             = []
 p["EnablePublicSharing"]        = False
@@ -270,7 +271,7 @@ configure_plugin() {
     # GET/POST /Plugins/{id}/Configuration. A hand-written peers.json is simply ignored — the
     # plugin only ever sees what the platform loaded — so configuration must go through the API.
     #
-    # This is a deliberate departure from HANDOFF §9, which proposed a standalone peers.json.
+    # This is a deliberate departure from design-decisions §8, which proposed a standalone peers.json.
     # Using the platform's own store is what actually works, and it keeps one source of truth.
     local payload
     payload=$(python3 - "$peerSid" "$peerName" "$peerUrl" "$who" "$localSid" "$libId" "$PEER_PASS" <<'PYEOF'

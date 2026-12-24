@@ -1,9 +1,9 @@
 # P2P Share — deployment and pairing
 
 This is the operational guide. The design rationale lives in
-[HANDOFF.md](../HANDOFF.md) and [jellyfin-p2p-share-design.html](jellyfin-p2p-share-design.html);
+[design-decisions.md](design-decisions.md) and [jellyfin-p2p-share-design.html](jellyfin-p2p-share-design.html);
 the source-level evidence for the constraints the plugin depends on is in
-[verification-12.4.md](verification-12.4.md) and [api-contracts-12.4.md](api-contracts-12.4.md).
+[jellyfin-12.4-constraints.md](jellyfin-12.4-constraints.md) and [api-contracts-12.4.md](api-contracts-12.4.md).
 
 ## Requirements
 
@@ -14,14 +14,32 @@ the source-level evidence for the constraints the plugin depends on is in
 ## Install
 
 ```bash
-./build.sh all          # builds, tests, and writes dist/Jellyfin.Plugin.P2PShare_<version>.zip
+./build.sh all          # builds, tests, and writes one archive per architecture into dist/
 ```
 
-Extract that zip into your Jellyfin plugin folder so you end up with:
+That produces a separate archive for each supported architecture:
+
+```
+dist/Jellyfin.Plugin.P2PShare_<version>_linux-x64.zip      # x86-64
+dist/Jellyfin.Plugin.P2PShare_<version>_linux-arm64.zip    # 64-bit ARM
+```
+
+Choose the one matching the Jellyfin host. Check with `uname -m`: `x86_64` → x64, `aarch64` →
+arm64. **The two are not interchangeable** — each carries a native SQLite library compiled for
+that CPU, and installing the wrong one makes the plugin fail when it first opens its database.
+
+Extract the matching zip into your Jellyfin plugin folder so you end up with:
 
 ```
 <config>/plugins/P2P Share/Jellyfin.Plugin.P2PShare.dll
+<config>/plugins/P2P Share/Microsoft.Data.Sqlite.dll
+<config>/plugins/P2P Share/SQLitePCLRaw.*.dll
+<config>/plugins/P2P Share/libe_sqlite3.so
 ```
+
+All five files must be present. Copying only the plugin DLL is a common mistake and produces a
+plugin that loads but throws a missing-assembly error the first time it touches its state
+database.
 
 Then restart Jellyfin. The plugin appears under **Dashboard → Plugins**, and its configuration
 page under **Dashboard → Server → P2P Share**.
@@ -156,12 +174,18 @@ that scrape and appear alongside your own media.
 
 ## Verification status
 
-Everything in `docs/` about Jellyfin's internals was read out of the **v12.4 source**, not assumed.
-The plugin builds against the real 12.4 packages with warnings-as-errors, and 56 unit tests cover
-range parsing, the concurrent-reader cache coordinator, content identity, import naming, and
-hardlinking.
+Everything in `docs/` about Jellyfin's internals was read out of the **v12.4 source**, not assumed;
+[jellyfin-12.4-constraints.md](jellyfin-12.4-constraints.md) records the file-by-file evidence. The
+plugin builds against the real 12.4 packages with warnings-as-errors, and 241 unit tests cover
+range parsing, the concurrent-reader cache coordinator, content identity, import naming and
+routing, hardlinking, manifest round-tripping, and channel series grouping.
 
-**Not yet done:** the plugin has never been loaded into a running Jellyfin instance. Nothing here
-has been exercised end to end at runtime — no peer has actually been paired, no stream proxied, and
-no real transtest run. The first runtime task is the one the handoff names: confirm a plugin
-controller is genuinely reachable and that auth behaves as described.
+**Exercised at runtime:** the plugin has been run against the two-instance Docker rig in `docker/`
+(two real Jellyfin 12.4 servers sharing media with each other), which is also what
+`docker/acceptance-test.sh` automates. That testing found several bugs which static analysis had
+not predicted — all fixed, each now covered by a regression test.
+
+**Not yet established:** production readiness. Playback, import, and cache behaviour are validated
+on the rig, not in a real deployment, and the definition of done in
+[design-decisions.md](design-decisions.md) §10 has not been signed off item by item. Treat this as
+working software that needs a careful trial, not as battle-tested.

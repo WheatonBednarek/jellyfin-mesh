@@ -10,7 +10,7 @@ namespace Jellyfin.Plugin.P2PShare.Tests;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Jellyfin issues one token per (UserId, DeviceId). HANDOFF §4.6 therefore requires a device id
+/// Jellyfin issues one token per (UserId, DeviceId). design-decisions §3.5 therefore requires a device id
 /// that is STABLE across restarts and DISTINCT per peer relationship: a shared constant makes two
 /// instances evict each other's sessions, and a value that changes each run abandons the previous
 /// token and forces a fresh login every time.

@@ -27,7 +27,7 @@ public sealed class PluginPaths
         // CacheStore.ResolveCacheDirectory for why.
         CacheFolder = applicationPaths.CachePath;
 
-        // peers.json is the only place secrets are stored (HANDOFF §9).
+        // peers.json is the only place secrets are stored (design-decisions §8).
         ConfigFilePath = Path.Combine(DataFolder, "peers.json");
         DatabasePath = Path.Combine(DataFolder, "state.db");
 
@@ -63,7 +63,7 @@ public sealed class PluginPaths
     /// </summary>
     /// <param name="path">The file to restrict.</param>
     /// <remarks>
-    /// HANDOFF §9 requires that peer passwords are not world-readable. On Windows the
+    /// design-decisions §8 requires that peer passwords are not world-readable. On Windows the
     /// Unix file mode is meaningless, so the call is skipped rather than throwing.
     /// </remarks>
     public static void RestrictToOwner(string path)

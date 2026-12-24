@@ -15,7 +15,7 @@ using Microsoft.Extensions.Logging;
 namespace Jellyfin.Plugin.P2PShare.Cache;
 
 /// <summary>
-/// Lifecycle state of a cache entry, per HANDOFF §9.
+/// Lifecycle state of a cache entry, per design-decisions §8.
 /// </summary>
 public enum CacheEntryState
 {
@@ -75,7 +75,7 @@ public class CacheEntryRecord
 /// Owns the on-disk media cache and its bookkeeping.
 /// </summary>
 /// <remarks>
-/// HANDOFF §6.2: files live at <c>&lt;cache&gt;/&lt;key&gt;.part</c> and are atomically renamed on
+/// design-decisions §5.2: files live at <c>&lt;cache&gt;/&lt;key&gt;.part</c> and are atomically renamed on
 /// completion. The contiguous extent is the file length, so no separate index exists.
 /// </remarks>
 public sealed class CacheStore
@@ -85,7 +85,7 @@ public sealed class CacheStore
     private readonly StateStore _stateStore;
     private readonly ILogger<CacheStore> _logger;
     // One handle per cache key, so all readers of a growing file share a single coordinator
-    // (HANDOFF §8: the highest-risk component).
+    // (design-decisions §7: the highest-risk component).
     private readonly ConcurrentDictionary<string, CacheEntryHandle> _handles = new(StringComparer.Ordinal);
 
     // Per-key gates. Two operations must not overlap for one cache key: finishing a download
@@ -189,7 +189,7 @@ public sealed class CacheStore
     /// <param name="cacheKey">Cache key.</param>
     /// <returns>The handle, or null when nothing holds this key in the current process.</returns>
     /// <remarks>
-    /// HANDOFF §6.2 / §6.3: the reader and writer guards for eviction and import both need to ask
+    /// design-decisions §5.2 / §6.3: the reader and writer guards for eviction and import both need to ask
     /// whether a key is currently in use. This answers without creating a handle as a side effect,
     /// which matters because creating one is what starts a download.
     /// </remarks>
@@ -294,7 +294,7 @@ public sealed class CacheStore
     /// </summary>
     /// <returns>The candidate rows, already ordered by <c>last_played_at</c> ascending.</returns>
     /// <remarks>
-    /// HANDOFF §6.2: this applies the <em>cheap</em> half of the eviction rules — pinned and
+    /// design-decisions §5.2: this applies the <em>cheap</em> half of the eviction rules — pinned and
     /// imported entries are permanently exempt, and only completed or corrupt entries may go,
     /// because a partial file is still being downloaded. The rule that needs live process state,
     /// "no reader currently holds it", can only be answered by the handles and is applied by
@@ -369,7 +369,7 @@ public sealed class CacheStore
     /// <param name="cacheKey">Cache key.</param>
     /// <returns>A task that completes once the gate is held.</returns>
     /// <remarks>
-    /// HANDOFF §6.2: promoting a finished download and reclaiming space for a key are mutually
+    /// design-decisions §5.2: promoting a finished download and reclaiming space for a key are mutually
     /// exclusive. Without this the evictor could unlink a file after <c>CacheVerifier</c> listed it
     /// but before it renamed it into place.
     /// </remarks>
@@ -580,7 +580,7 @@ public sealed class CacheStore
     /// The per-key gate that serialises completion against eviction.
     /// </summary>
     /// <remarks>
-    /// HANDOFF §6.2: promoting a finished download and reclaiming space for a key are mutually
+    /// design-decisions §5.2: promoting a finished download and reclaiming space for a key are mutually
     /// exclusive. Without this the evictor could unlink a file after <c>CacheVerifier</c> listed
     /// it but before it renamed it into place.
     /// </remarks>

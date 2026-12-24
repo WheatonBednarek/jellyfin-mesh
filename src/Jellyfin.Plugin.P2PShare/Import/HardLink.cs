@@ -9,7 +9,7 @@ namespace Jellyfin.Plugin.P2PShare.Import;
 /// </summary>
 /// <remarks>
 /// <para>
-/// HANDOFF §6.3: import works by hardlinking the completed cache file into a media folder.
+/// design-decisions §5.3: import works by hardlinking the completed cache file into a media folder.
 /// Hardlinks cost zero extra space on the same filesystem and — crucially — do not break the
 /// cache proxy's URL for any in-flight stream the way a move would.
 /// </para>
@@ -63,7 +63,7 @@ public static class HardLink
     /// <param name="destinationDirectory">Directory the link would live in.</param>
     /// <returns>True when linking is possible.</returns>
     /// <remarks>
-    /// HANDOFF §6.3 asks for cross-device detection up front. Comparing <c>st_dev</c> is not
+    /// design-decisions §5.3 asks for cross-device detection up front. Comparing <c>st_dev</c> is not
     /// portably available from .NET, and hand-parsing <c>struct stat</c> is architecture
     /// dependent. Creating a throwaway link answers the question exactly, on every platform,
     /// and costs one syscall.

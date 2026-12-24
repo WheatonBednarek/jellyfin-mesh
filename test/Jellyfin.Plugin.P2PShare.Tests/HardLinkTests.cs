@@ -9,7 +9,7 @@ namespace Jellyfin.Plugin.P2PShare.Tests;
 /// Tests the hardlink helper.
 /// </summary>
 /// <remarks>
-/// HANDOFF §6.3: import works by hardlinking, never moving, because moving breaks the cache
+/// design-decisions §5.3: import works by hardlinking, never moving, because moving breaks the cache
 /// proxy's URL for any in-flight stream. These tests exercise the real syscalls, since the
 /// whole mechanism depends on them behaving as expected on this filesystem.
 /// </remarks>
@@ -58,7 +58,7 @@ public class HardLinkTests : IDisposable
     [Fact]
     public void TryCreate_DoesNotRemoveTheOriginal()
     {
-        // A move would break an in-flight stream holding the cache path (HANDOFF §6.3).
+        // A move would break an in-flight stream holding the cache path (design-decisions §5.3).
         var source = Path.Combine(_dir, "source.mkv");
         var link = Path.Combine(_dir, "link.mkv");
         File.WriteAllText(source, "data");

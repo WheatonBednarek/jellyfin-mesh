@@ -7,7 +7,7 @@ namespace Jellyfin.Plugin.P2PShare.Tests;
 /// Tests for HTTP Range parsing.
 /// </summary>
 /// <remarks>
-/// HANDOFF §4.2: Jellyfin's relay forwards the client's Range upstream and mirrors back the
+/// design-decisions §3.2: Jellyfin's relay forwards the client's Range upstream and mirrors back the
 /// status, Content-Range, Content-Length and Accept-Ranges. If the parsing or the resulting
 /// headers are wrong, seeking breaks — so these cases are worth pinning down exactly.
 /// <para>

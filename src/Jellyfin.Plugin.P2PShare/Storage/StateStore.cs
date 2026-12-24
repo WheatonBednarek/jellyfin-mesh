@@ -5,7 +5,7 @@ using Microsoft.Data.Sqlite;
 namespace Jellyfin.Plugin.P2PShare.Storage;
 
 /// <summary>
-/// Owns the SQLite database described in HANDOFF §9, deliberately separate from
+/// Owns the SQLite database described in design-decisions §8, deliberately separate from
 /// <c>peers.json</c> (secrets there, state here).
 /// </summary>
 public sealed class StateStore : IDisposable
@@ -109,7 +109,7 @@ public sealed class StateStore : IDisposable
 
             using var command = connection.CreateCommand();
             command.CommandText = """
-                -- What each peer has told us it holds (HANDOFF §9).
+                -- What each peer has told us it holds (design-decisions §8).
                 --
                 -- The key is (peer_server_id, cache_key), NOT cache_key alone. The cache key is a
                 -- content signature with no peer identity in it, so two peers offering the same
@@ -167,7 +167,7 @@ public sealed class StateStore : IDisposable
                 );
 
                 -- Records planned/pending imports so the dry-run view can show them
-                -- before anything is committed to disk (HANDOFF §6.3).
+                -- before anything is committed to disk (design-decisions §5.3).
                 CREATE TABLE IF NOT EXISTS import_plan (
                     cache_key    TEXT NOT NULL,
                     peer_server_id TEXT NOT NULL,

@@ -13,7 +13,7 @@ namespace Jellyfin.Plugin.P2PShare.Cache;
 /// </summary>
 /// <remarks>
 /// <para>
-/// HANDOFF §6.2: <c>&lt;cache&gt;/&lt;sha256&gt;.part</c> → verify the hash → atomic <c>rename()</c>
+/// design-decisions §5.2: <c>&lt;cache&gt;/&lt;sha256&gt;.part</c> → verify the hash → atomic <c>rename()</c>
 /// to the final name. Resumability falls out of the same design: the part file's length <em>is</em>
 /// the contiguous extent, so an interrupted download resumes instead of restarting.
 /// </para>
@@ -59,7 +59,7 @@ public sealed class CacheVerifier
     /// <param name="ct">Cancellation token.</param>
     /// <returns>Lowercase hex sha256.</returns>
     /// <remarks>
-    /// Delegates to <see cref="ContentIdentity.ComputeSha256Async"/>: HANDOFF §8 resolved the
+    /// Delegates to <see cref="ContentIdentity.ComputeSha256Async"/>: design-decisions §7 resolved the
     /// content-hash question as "cheap proxy in the manifest, real sha256 only when bytes are
     /// actually downloaded", and this is that second half.
     /// </remarks>
@@ -92,7 +92,7 @@ public sealed class CacheVerifier
     {
         ArgumentNullException.ThrowIfNull(record);
 
-        // HANDOFF §6.2: completion and eviction are mutually exclusive. Hold the key's gate from
+        // design-decisions §5.2: completion and eviction are mutually exclusive. Hold the key's gate from
         // before the file is measured until after the row has been rewritten, so a concurrent
         // eviction pass cannot delete the file this method is about to rename and bless.
         using (await _cacheStore.AcquireKeyGateAsync(record.CacheKey).ConfigureAwait(false))
@@ -110,7 +110,7 @@ public sealed class CacheVerifier
 
             // Re-read the length rather than trusting the row: the entry may have finished after
             // the caller fetched it, and the file length is the authoritative contiguous extent
-            // (HANDOFF §6.2).
+            // (design-decisions §5.2).
             var fileBytes = new FileInfo(partPath).Length;
             if (record.TotalBytes <= 0 || fileBytes < record.TotalBytes)
             {
@@ -192,7 +192,7 @@ public sealed class CacheVerifier
                     Directory.CreateDirectory(Path.GetDirectoryName(libraryPath)!);
                 }
 
-                // HANDOFF §6.2: atomic publish. Overwrite is safe because a previous promotion of
+                // design-decisions §5.2: atomic publish. Overwrite is safe because a previous promotion of
                 // the same content-hash key produced byte-identical content.
                 File.Move(partPath, wantFinalPath, overwrite: true);
                 finalPath = wantFinalPath;
@@ -255,7 +255,7 @@ public sealed class CacheVerifier
     /// <param name="record">The cache row for the entry.</param>
     /// <returns>The resume offset in bytes, or 0 when nothing usable is present.</returns>
     /// <remarks>
-    /// HANDOFF §6.2: the part file's length <em>is</em> the contiguous extent, because writes are
+    /// design-decisions §5.2: the part file's length <em>is</em> the contiguous extent, because writes are
     /// strictly append-at-high-water-mark (<see cref="CacheEntryHandle"/>). That makes resuming a
     /// single <c>length</c> call with no index and no persisted offset to drift out of sync.
     /// A file longer than the advertised total is a torn or mismatched download, so it reports 0
@@ -438,7 +438,7 @@ public sealed class CacheVerifier
             return final;
         }
 
-        // HANDOFF §6.2: the final name is simply the part name without the suffix.
+        // design-decisions §5.2: the final name is simply the part name without the suffix.
         const string suffix = ".part";
         if (partPath.EndsWith(suffix, StringComparison.Ordinal))
         {

@@ -20,7 +20,7 @@ namespace Jellyfin.Plugin.P2PShare.Import;
 /// </summary>
 /// <remarks>
 /// <para>
-/// HANDOFF §6.3: a Jellyfin library <em>is</em> a set of folders on disk, so "watch it and it
+/// design-decisions §5.3: a Jellyfin library <em>is</em> a set of folders on disk, so "watch it and it
 /// moves into my library" requires real, scan-indexed files. The mechanism is a hardlink, never
 /// a move — moving breaks the cache proxy's URL for any in-flight stream.
 /// </para>
@@ -139,7 +139,7 @@ public sealed class ImportService
             return false;
         }
 
-        // Guard 1: complete and verified (HANDOFF §6.3).
+        // Guard 1: complete and verified (design-decisions §5.3).
         if (record.State != CacheEntryState.Complete)
         {
             return false;
@@ -229,7 +229,7 @@ public sealed class ImportService
             return false;
         }
 
-        // Dry run: record what would happen and stop. HANDOFF §6.3 asks for a diagnostic view
+        // Dry run: record what would happen and stop. design-decisions §5.3 asks for a diagnostic view
         // showing generated paths before committing.
         if (configuration.ImportDryRun)
         {
@@ -326,7 +326,7 @@ public sealed class ImportService
     /// </summary>
     /// <param name="path">The imported file.</param>
     /// <remarks>
-    /// HANDOFF §6.3: notify, don't rescan. A full scan per import is heavy;
+    /// design-decisions §5.3: notify, don't rescan. A full scan per import is heavy;
     /// <c>QueueLibraryScan</c> is reserved as a fallback for the nightly sweep.
     /// </remarks>
     private void NotifyLibrary(string path)

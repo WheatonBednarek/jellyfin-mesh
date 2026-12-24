@@ -14,7 +14,7 @@ spot-checked by hand. Citations are `path:line` relative to the source root.
 | `GetTranscodedFile` | `(StreamState, bool isHeadRequest, HttpContext, ITranscodeManager, string, TranscodingJobType, CancellationTokenSource)` :123 | Sets `Accept-Ranges: none` (:135), wraps in `ProgressiveFileStream`. |
 
 `PhysicalFileResult` computes ranges against the file's **current on-disk length**, so it is safe
-only for a **completed** cache file — never for a `.part` still growing (HANDOFF §4.2). Plan:
+only for a **completed** cache file — never for a `.part` still growing (design-decisions §3.2). Plan:
 
 - complete file → `GetStaticFileResult` (correct 206/Content-Range/Content-Length for free)
 - in-progress file → hand-rolled `Protocol.Http` proxy that resolves undownloaded ranges from the peer
@@ -80,10 +80,10 @@ range-incapable (`CanSeek => false` :55, `Length` throws :61, `Seek` throws :129
 - Plugin controllers are auto-registered (`ApplicationHost.GetApiPluginAssemblies()` :1010-1022,
   `typeof(ControllerBase).IsAssignableFrom`) and added via `AddApplicationPart`
   (`ApiServiceCollectionExtensions.cs:158-161`). **No attribute is needed for registration — but
-  HANDOFF §4.6 requires explicit auth on every peer-facing route, including blob and stream.**
+  design-decisions §3.5 requires explicit auth on every peer-facing route, including blob and stream.**
 
 ## Consequence for the build
 
 `GetStaticFileResult` (ranged `PhysicalFileResult`) is the *easy* path and is correct **only once a
 cache entry is complete**. Everything hard about this project lives in the window before that,
-which is exactly why HANDOFF §4.2 forbids exposing the in-progress file as `Protocol.File`.
+which is exactly why design-decisions §3.2 forbids exposing the in-progress file as `Protocol.File`.

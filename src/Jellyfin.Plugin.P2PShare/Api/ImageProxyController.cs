@@ -19,7 +19,7 @@ namespace Jellyfin.Plugin.P2PShare.Api;
 /// Proxies artwork from peers so the browser never needs peer credentials.
 /// </summary>
 /// <remarks>
-/// HANDOFF §5 explicitly says <b>do not build</b> <c>/P2PShare/Image/...</c> on the *peer* side —
+/// design-decisions §4 explicitly says <b>do not build</b> <c>/P2PShare/Image/...</c> on the *peer* side —
 /// Jellyfin's existing <c>/Items/{id}/Images/{type}</c> is used for that. This controller is the
 /// local-side counterpart: it fetches from the peer's existing image endpoint and re-serves the
 /// bytes locally, because exposing a peer token to a browser would be a credential leak.

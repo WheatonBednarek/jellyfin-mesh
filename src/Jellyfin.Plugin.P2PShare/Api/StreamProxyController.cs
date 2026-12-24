@@ -20,12 +20,12 @@ namespace Jellyfin.Plugin.P2PShare.Api;
 /// </summary>
 /// <remarks>
 /// <para>
-/// HANDOFF §4.2: the in-progress file is <b>never</b> exposed as <c>Protocol.File</c>. This
+/// design-decisions §3.2: the in-progress file is <b>never</b> exposed as <c>Protocol.File</c>. This
 /// endpoint resolves not-yet-downloaded ranges by fetching them from the owning peer, so the
 /// client sees a stable, seekable byte stream even while the download is still running.
 /// </para>
 /// <para>
-/// HANDOFF §4.3: ffmpeg fetches this URL directly for a transcode, issuing its own non-linear
+/// design-decisions §3.3: ffmpeg fetches this URL directly for a transcode, issuing its own non-linear
 /// range requests, possibly at the same time as a direct-play relay on the same cache key.
 /// Everything is delegated to <see cref="StreamCoordinator"/>, which serialises writers.
 /// </para>
@@ -137,7 +137,7 @@ public class StreamProxyController : ControllerBase
         var stored = _manifestCache.GetItem(cacheKey);
 
         // A completed cache file must keep working even if the peer never returns
-        // (HANDOFF §6.2: stale, not deleted). So resolve a local copy first.
+        // (design-decisions §5.2: stale, not deleted). So resolve a local copy first.
         var record = await _cacheStore.GetRecordAsync(cacheKey).ConfigureAwait(false);
         var localPath = ResolveLocalPath(record, cacheKey);
 
@@ -243,7 +243,7 @@ public class StreamProxyController : ControllerBase
         try
         {
             // Fail fast and clearly when a peer is unreachable, rather than hanging the player
-            // (HANDOFF §8).
+            // (design-decisions §7).
             range = await _coordinator
                 .OpenRangeAsync(Configuration, peer, stored.Item, offset, length, cancellationToken)
                 .ConfigureAwait(false);
@@ -406,7 +406,7 @@ public class StreamProxyController : ControllerBase
     /// <returns>How the header was interpreted.</returns>
     /// <remarks>
     /// Only a single range is honoured. Multi-range requests would require a multipart response,
-    /// and neither Jellyfin's relay nor ffmpeg needs them (HANDOFF §6.1: linear playback).
+    /// and neither Jellyfin's relay nor ffmpeg needs them (design-decisions §5.1: linear playback).
     /// Exposed as internal so the range semantics can be unit-tested directly — a bug here is a
     /// broken seek, which is the single most user-visible failure this plugin can have.
     /// </remarks>

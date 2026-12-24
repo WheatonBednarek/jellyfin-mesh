@@ -43,7 +43,7 @@ public sealed class ManifestCache
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The number of items stored.</returns>
     /// <remarks>
-    /// HANDOFF §6.2: an item disappearing from the manifest marks it <b>stale, not deleted</b>.
+    /// design-decisions §5.2: an item disappearing from the manifest marks it <b>stale, not deleted</b>.
     /// Rows are therefore kept and only <c>last_seen_at</c> is refreshed, so a complete cache
     /// file keeps working even if the peer never returns.
     /// </remarks>

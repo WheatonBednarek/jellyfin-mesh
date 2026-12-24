@@ -9,7 +9,7 @@ namespace Jellyfin.Plugin.P2PShare.Manifest;
 /// </summary>
 /// <remarks>
 /// <para>
-/// HANDOFF §8 left the content-hash question open: Jellyfin stores no file hash on
+/// design-decisions §7 left the content-hash question open: Jellyfin stores no file hash on
 /// <c>BaseItem</c> (only <c>ProviderIds</c>; the ETag is just <c>DateLastSaved</c>), so a real
 /// sha256 means reading every shared file. Hashing a large library eagerly is an expensive,
 /// IO-bound first run.

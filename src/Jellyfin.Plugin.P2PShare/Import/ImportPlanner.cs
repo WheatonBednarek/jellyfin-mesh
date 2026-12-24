@@ -37,7 +37,7 @@ public class ImportPlan
 /// Decides where an item would land, without moving anything.
 /// </summary>
 /// <remarks>
-/// HANDOFF §6.3: naming is "the messy part". Correct scraping depends on Jellyfin's conventions
+/// design-decisions §5.3: naming is "the messy part". Correct scraping depends on Jellyfin's conventions
 /// (<c>Some Film (1999)/Some Film (1999).mkv</c>; TV needs <c>Season 01/S01E02.ext</c>), so this
 /// type produces a plan that a dry-run view can show <em>before</em> committing.
 /// </remarks>

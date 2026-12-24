@@ -14,8 +14,8 @@ namespace Jellyfin.Plugin.P2PShare.Manifest;
 /// Daily task that pulls every peer's manifest.
 /// </summary>
 /// <remarks>
-/// HANDOFF §1: each instance publishes a daily manifest of what it is willing to serve.
-/// HANDOFF §12: unreachable peers must not fail the run.
+/// design-decisions §1: each instance publishes a daily manifest of what it is willing to serve.
+/// design-decisions §10: unreachable peers must not fail the run.
 /// </remarks>
 public class ManifestSyncTask : IScheduledTask
 {

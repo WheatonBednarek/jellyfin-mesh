@@ -23,7 +23,7 @@ namespace Jellyfin.Plugin.P2PShare.Api;
 /// </summary>
 /// <remarks>
 /// These are local administrative routes, not peer-facing, so they require elevation
-/// (HANDOFF §4.6: admin is a role claim; <c>Policies.RequiresElevation</c> is the policy that
+/// (design-decisions §3.5: admin is a role claim; <c>Policies.RequiresElevation</c> is the policy that
 /// checks it).
 /// </remarks>
 [ApiController]
@@ -146,7 +146,7 @@ public class AdminController : ControllerBase
             }
             catch (Exception ex)
             {
-                // One bad peer must not abort the whole sync (HANDOFF §12).
+                // One bad peer must not abort the whole sync (design-decisions §10).
                 _logger.LogWarning(ex, "Manual sync failed for peer {Peer}", name);
                 results.Add(new PeerSyncResult
                 {
@@ -200,7 +200,7 @@ public class AdminController : ControllerBase
     /// </summary>
     /// <returns>The planned import paths, flagged as actionable or blocked.</returns>
     /// <remarks>
-    /// HANDOFF §6.3 asks for a dry-run/diagnostic view showing generated paths before
+    /// design-decisions §5.3 asks for a dry-run/diagnostic view showing generated paths before
     /// committing. This is that view: it touches no files.
     /// </remarks>
     [HttpGet("Import/Plan")]

@@ -10,7 +10,7 @@ namespace Jellyfin.Plugin.P2PShare.Cache;
 /// </summary>
 /// <remarks>
 /// <para>
-/// HANDOFF §4.3: a transcode makes <b>ffmpeg</b> fetch the stream URL directly, as a separate
+/// design-decisions §3.3: a transcode makes <b>ffmpeg</b> fetch the stream URL directly, as a separate
 /// process with no session of its own. The endpoint is therefore reached with no credentials,
 /// and Jellyfin reports the result as:
 /// </para>
@@ -26,7 +26,7 @@ namespace Jellyfin.Plugin.P2PShare.Cache;
 /// (DynamicHlsHelper.cs:694 builds subtitles.m3u8 with <c>&amp;ApiKey={user.GetToken()}</c>).
 /// That is not usable here: a query-string token is only honoured when
 /// <c>EnableLegacyAuthorization</c> is on (AuthorizationContext.cs:104-110), and an API key is
-/// unacceptable because it is unconditionally an administrator (HANDOFF §4.6), which would
+/// unacceptable because it is unconditionally an administrator (design-decisions §3.5), which would
 /// destroy the peer boundary this plugin exists to enforce.
 /// </para>
 /// <para>
