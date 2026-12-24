@@ -18,7 +18,7 @@ namespace Jellyfin.Plugin.P2PShare;
 /// Registers the plugin's services with the server container.
 /// </summary>
 /// <remarks>
-/// HANDOFF §4.5: this interface requires a parameterless constructor, and
+/// design-decisions §3.4: this interface requires a parameterless constructor, and
 /// <c>ApplicationHost.RegisterServices</c> feeds the same <see cref="IServiceCollection"/> that
 /// <c>Startup.ConfigureServices</c> later adds hosted services to — so <c>AddHostedService</c>
 /// from here works.
@@ -45,7 +45,7 @@ public class ServiceRegistrator : IPluginServiceRegistrator
         //     NO ConnectTimeout (Jellyfin.Networking/HttpClientExtension.cs). Against a peer whose
         //     address is black-holed — a firewall DROP, a stopped container on a stale IP — the
         //     connect hangs indefinitely, so the stream request never returns and the user sees a
-        //     spinner forever instead of an error. HANDOFF §8 requires fail-fast.
+        //     spinner forever instead of an error. design-decisions §7 requires fail-fast.
         //
         // So: no overall timeout (long downloads are legitimate), a bounded connect timeout, and
         // a pooled-connection lifetime so DNS changes and a re-pointed peer are picked up.
@@ -70,12 +70,12 @@ public class ServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<ShareService>();
 
         // Cache layer. The reader coordinator is the single highest-risk component
-        // (HANDOFF §8), so it is a singleton owning all per-key locking.
+        // (design-decisions §7), so it is a singleton owning all per-key locking.
         serviceCollection.AddSingleton<CacheStore>();
         serviceCollection.AddSingleton<StreamCoordinator>();
 
-        // Cache hardening (HANDOFF §10 phase 5). Both take the store's per-key gate, so they must
-        // be the same instances the store's readers are using — hence singletons, like the store.
+        // Cache hardening. Both take the store's per-key gate, so they must be the same instances the
+        // store's readers are using — hence singletons, like the store.
         serviceCollection.AddSingleton<CacheVerifier>();
         serviceCollection.AddSingleton<StreamTokenService>();
         serviceCollection.AddSingleton<CacheEvictor>();

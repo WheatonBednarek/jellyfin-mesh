@@ -15,7 +15,7 @@ namespace Jellyfin.Plugin.P2PShare.Peers;
 /// </summary>
 /// <remarks>
 /// <para>
-/// HANDOFF §4.6: plugin controllers are not <c>[Authorize]</c> by default, so every peer-facing
+/// design-decisions §3.5: plugin controllers are not <c>[Authorize]</c> by default, so every peer-facing
 /// route — including blob and stream — must validate explicitly. This type is that check.
 /// </para>
 /// <para>
@@ -32,7 +32,7 @@ public sealed class PeerAccessValidator
     /// The only account names permitted to read shared content, by convention.
     /// </summary>
     /// <remarks>
-    /// HANDOFF §11: the pairing runbook creates one user per peer named <c>peer-&lt;name&gt;</c>.
+    /// design-decisions §9: the pairing runbook creates one user per peer named <c>peer-&lt;name&gt;</c>.
     /// Matching on that prefix keeps the boundary explicit and reviewable, and avoids inventing
     /// a second permission system that could drift from Jellyfin's own.
     /// </remarks>
@@ -69,7 +69,7 @@ public sealed class PeerAccessValidator
     /// <param name="peerServerId">The peer's server id.</param>
     /// <returns>A stable, distinct device id.</returns>
     /// <remarks>
-    /// HANDOFF §4.6: one token per (UserId, DeviceId). A shared constant would make two
+    /// design-decisions §3.5: one token per (UserId, DeviceId). A shared constant would make two
     /// instances evict each other's sessions.
     /// </remarks>
     public string BuildDeviceId(string peerServerId)
@@ -223,6 +223,31 @@ public sealed class PeerAccessValidator
     }
 
     /// <summary>
+    /// Reads the library (collection folder) ids a user has been granted.
+    /// </summary>
+    /// <param name="user">The Jellyfin user.</param>
+    /// <returns>The granted library ids, or an empty list when the grant cannot be read.</returns>
+    /// <remarks>
+    /// <para>
+    /// Exposed so peer-facing routes can scope their own answers to the calling account. The
+    /// manifest route in particular must not advertise an item merely because its library is in
+    /// the server's share list: the account asking may not have been granted that library.
+    /// Reading the grant in exactly one place keeps the route and the authorization check from
+    /// drifting apart, which is how a "verified" grant becomes a decorative one.
+    /// </para>
+    /// <para>
+    /// An unreadable grant returns an empty list rather than throwing. Callers treat that as
+    /// "this account may see nothing", which fails closed; the alternative — propagating the
+    /// error or guessing — would either break the route or widen the disclosure.
+    /// </para>
+    /// </remarks>
+    public static IReadOnlyList<Guid> GetGrantedLibraryIds(Jellyfin.Database.Implementations.Entities.User user)
+    {
+        ArgumentNullException.ThrowIfNull(user);
+        return GetEnabledFolders(user);
+    }
+
+    /// <summary>
     /// Reads the collection folders a user is permitted to see.
     /// </summary>
     /// <param name="user">The Jellyfin user.</param>
@@ -253,6 +278,42 @@ public sealed class PeerAccessValidator
     {
         ArgumentNullException.ThrowIfNull(configuration);
         return configuration.Share.Enabled && configuration.Share.LibraryIds.Count > 0;
+    }
+
+    /// <summary>
+    /// Resolves the Jellyfin user a principal authenticated as.
+    /// </summary>
+    /// <param name="user">The authenticated principal.</param>
+    /// <returns>The user, or null when the principal names no known account.</returns>
+    /// <remarks>
+    /// <para>
+    /// Mirrors the identity resolution inside <see cref="IsAuthorizedPeer(ClaimsPrincipal?, PluginConfiguration?, out string)"/>
+    /// so a route that has already been authorized can look the same account up again without
+    /// re-deriving the claim type. The claim is matched case-insensitively because
+    /// <c>CustomAuthenticationHandler</c> emits it on the token, and ASP.NET's inbound claim
+    /// type mapping rewrites claim types on the way in (Jellyfin.Api/Constants/
+    /// InternalClaimTypes.cs).
+    /// </para>
+    /// <para>
+    /// A caller that cannot resolve a user must fail closed. Returning null here rather than an
+    /// empty grant keeps "unknown account" distinguishable from "account granted nothing" at the
+    /// call site, even though both must end in an empty result.
+    /// </para>
+    /// </remarks>
+    public Jellyfin.Database.Implementations.Entities.User? ResolveUser(ClaimsPrincipal? user)
+    {
+        if (user is null)
+        {
+            return null;
+        }
+
+        var userIdText = FindClaim(user, UserIdClaim);
+        if (!Guid.TryParse(userIdText, out var userId))
+        {
+            return null;
+        }
+
+        return _userManager.GetUserById(userId);
     }
 
     /// <summary>
@@ -289,7 +350,7 @@ public sealed class PeerAccessValidator
     /// <param name="configuration">The plugin configuration.</param>
     /// <returns>Peers in configured order.</returns>
     /// <remarks>
-    /// HANDOFF §3 decision 8: first reachable peer in configured order serves the whole item.
+    /// design-decisions §2 decision 8: first reachable peer in configured order serves the whole item.
     /// Order is therefore meaningful and preserved.
     /// </remarks>
     public static IReadOnlyList<PeerConfig> GetEnabledPeers(PluginConfiguration configuration)

@@ -22,7 +22,7 @@ namespace Jellyfin.Plugin.P2PShare.Manifest;
 /// Builds the manifest of items we are willing to serve to peers.
 /// </summary>
 /// <remarks>
-/// HANDOFF §5 / §11: the manifest is a convenience layer. The <b>security boundary is the
+/// design-decisions §4 / §11: the manifest is a convenience layer. The <b>security boundary is the
 /// library grant</b> (<c>UserPolicy.EnabledFolders</c>), which Jellyfin enforces server-side
 /// regardless of plugin correctness. Everything here assumes the caller has already been
 /// authenticated by Jellyfin and can only see the libraries granted to its account.
@@ -63,15 +63,60 @@ public sealed class ShareService
     /// <param name="configuration">Plugin configuration.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The manifest payload.</returns>
+    /// <remarks>
+    /// Equivalent to calling the account-aware overload with a <see langword="null"/> grant, which
+    /// means "every shared library". Callers that know which account is asking should use the
+    /// overload instead, so the manifest is scoped to that account's own grant.
+    /// </remarks>
+    public Task<ManifestDocument> BuildAsync(
+        PluginConfiguration configuration,
+        CancellationToken cancellationToken)
+        => BuildAsync(configuration, null, cancellationToken);
+
+    /// <summary>
+    /// Builds the manifest advertised to a specific peer account.
+    /// </summary>
+    /// <param name="configuration">Plugin configuration.</param>
+    /// <param name="grantedLibraryIds">
+    /// The library ids the requesting account has been granted, or <see langword="null"/> to
+    /// advertise every shared library (the historical, account-agnostic behaviour).
+    /// </param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The manifest payload.</returns>
+    /// <remarks>
+    /// <para>
+    /// design-decisions §3.5: the server's share list is not the same thing as any one peer's grant. A
+    /// peer account is granted a <em>subset</em> of the shared libraries, and the manifest must
+    /// reflect that subset. Building from <c>Share.LibraryIds</c> alone handed a peer granted only
+    /// library A the names, paths, provider ids and artwork tags of libraries B and C as well —
+    /// a metadata and path disclosure. File bytes were never at risk
+    /// (<c>PeerBlobController.IsInSharedLibrary</c> re-checks the grant), but the manifest told
+    /// that account what exists.
+    /// </para>
+    /// <para>
+    /// This is defence in depth, exactly like the blob route:
+    /// <see cref="Peers.PeerAccessValidator.IsAuthorizedPeer(ClaimsPrincipal?, PluginConfiguration?, out string)"/>
+    /// already rejects an account whose grant is not a subset of the shared list, so in the
+    /// intended configuration the intersection below is a no-op. It exists so a future caller, a
+    /// partially-configured account, or a validator regression cannot silently turn a
+    /// per-library grant into a whole-server one.
+    /// </para>
+    /// <para>
+    /// The intersection can only ever <em>shrink</em> the set. A granted id that this server does
+    /// not share is dropped rather than honoured: an unshared library must never become visible
+    /// merely because an account happens to list it.
+    /// </para>
+    /// </remarks>
     public async Task<ManifestDocument> BuildAsync(
         PluginConfiguration configuration,
+        IEnumerable<Guid>? grantedLibraryIds,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(configuration);
 
         var items = new List<ManifestItem>();
 
-        foreach (var libraryId in configuration.Share.LibraryIds)
+        foreach (var libraryId in ResolveSharedLibraries(configuration, grantedLibraryIds))
         {
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -104,6 +149,55 @@ public sealed class ShareService
         };
     }
 
+    /// <summary>
+    /// Works out which libraries a manifest may enumerate.
+    /// </summary>
+    /// <param name="configuration">Plugin configuration.</param>
+    /// <param name="grantedLibraryIds">The requesting account's grant, or null for "all shared".</param>
+    /// <returns>The library ids to walk, in the order configured.</returns>
+    /// <remarks>
+    /// <para>
+    /// Order is preserved from the shared list rather than from the grant, so the manifest stays
+    /// stable across calls that differ only in how the caller enumerated the account's folders
+    /// (Jellyfin stores <c>EnabledFolders</c> as an unordered preference).
+    /// </para>
+    /// <para>
+    /// A null grant keeps the historical behaviour and <b>not</b> an empty one: an absent grant
+    /// means "no account was named", whereas an empty grant means "this account may see nothing".
+    /// Collapsing the two would either leak everything to an ungranted account or break every
+    /// caller that predates the account-aware path.
+    /// </para>
+    /// </remarks>
+    internal static IReadOnlyList<Guid> ResolveSharedLibraries(
+        PluginConfiguration configuration,
+        IEnumerable<Guid>? grantedLibraryIds)
+    {
+        ArgumentNullException.ThrowIfNull(configuration);
+
+        var shared = configuration.Share.LibraryIds;
+        if (grantedLibraryIds is null)
+        {
+            // A copy rather than the live list: the caller must not be able to mutate the server's
+            // sharing configuration by way of a return value.
+            return shared.ToList();
+        }
+
+        var granted = grantedLibraryIds.ToHashSet();
+
+        // Iterating `shared` (not `granted`) is what makes this an intersection and not a union:
+        // an id that is granted but unshared is simply never reached.
+        var scoped = new List<Guid>(shared.Count);
+        foreach (var libraryId in shared)
+        {
+            if (granted.Contains(libraryId))
+            {
+                scoped.Add(libraryId);
+            }
+        }
+
+        return scoped;
+    }
+
     private IEnumerable<BaseItem> EnumerateShareableItems(BaseItem folder)
     {
         // Recursive walk over real library items. Channels and virtual items are skipped:
@@ -115,7 +209,7 @@ public sealed class ShareService
 
         foreach (var child in folderItem.GetRecursiveChildren())
         {
-            // HANDOFF §6: embedded subtitles only, and no sidecar sharing. A file that is
+            // design-decisions §5: embedded subtitles only, and no sidecar sharing. A file that is
             // itself a subtitle is not a media item.
             if (child is Video or MediaBrowser.Controller.Entities.Audio.Audio)
             {
@@ -194,11 +288,11 @@ public sealed class ShareService
         // Cast and crew, so the peer's detail page has credits like a normal library item.
         manifestItem.People = BuildPeople(item);
 
-        // HANDOFF §4.1: MediaStreams must be populated with real indices. A missing video or
+        // design-decisions §3.1: MediaStreams must be populated with real indices. A missing video or
         // audio stream reads as "unprobed" and triggers a probe against the peer.
         PopulateStreams(item, manifestItem);
 
-        // HANDOFF §4.1: Bitrate must always be populated or Jellyfin substitutes 40 Mbps.
+        // design-decisions §3.1: Bitrate must always be populated or Jellyfin substitutes 40 Mbps.
         manifestItem.Bitrate ??= manifestItem.MediaStreams
             .Where(s => s.BitRate.HasValue)
             .Select(s => (long)s.BitRate!.Value)
@@ -218,17 +312,23 @@ public sealed class ShareService
             }
 
             manifestItem.Bitrate ??= 1;
+        }
 
         // PrimaryImageTag is a convenience mirror of ImageTags["Primary"], kept because the image
         // proxy and the channel both read it directly.
+        //
+        // This must run unconditionally. It previously sat inside the bitrate fallback above, so
+        // it only ever ran for an item whose bitrate was null or zero — which is almost nothing,
+        // since Video.TotalBitrate and a probed audio stream both populate Bitrate. Every normal
+        // item therefore shipped with ImageTags["Primary"] set but PrimaryImageTag null, and the
+        // consumers that read the mirror directly saw no artwork.
         if (manifestItem.ImageTags.TryGetValue("Primary", out var primaryTag))
         {
             manifestItem.PrimaryImageTag = primaryTag;
         }
-        }
 
         // Optional eager hashing. Off by default: hashing a large library up front is an
-        // expensive IO-bound first run (HANDOFF §8).
+        // expensive IO-bound first run (design-decisions §7).
         if (configuration.Share.ComputeHashEagerly)
         {
             manifestItem.Sha256 = await ContentIdentity
@@ -257,7 +357,7 @@ public sealed class ShareService
 
             foreach (var stream in primary.MediaStreams)
             {
-                // Embedded subtitles only (HANDOFF §2 non-goals): never advertise a sidecar,
+                // Embedded subtitles only (design-decisions §1 non-goals): never advertise a sidecar,
                 // because the blob route deliberately will not serve separate files.
                 if (stream.Type == MediaBrowser.Model.Entities.MediaStreamType.Subtitle
                     && stream.IsExternal)

@@ -11,13 +11,13 @@ namespace Jellyfin.Plugin.P2PShare.Cache;
 /// </summary>
 /// <remarks>
 /// <para>
-/// HANDOFF §4.3 / §8: two independent consumers hit the stream endpoint for the same cache key —
+/// design-decisions §3.3 / §8: two independent consumers hit the stream endpoint for the same cache key —
 /// Jellyfin relaying a direct-play request, and ffmpeg fetching the URL itself for a transcode.
 /// ffmpeg seeks non-linearly. Both may be active at once. This type is the single point that
 /// serialises writes and guarantees a reader never observes a hole.
 /// </para>
 /// <para>
-/// The cache only ever extends a single contiguous high-water mark from zero (HANDOFF §6.1):
+/// The cache only ever extends a single contiguous high-water mark from zero (design-decisions §5.1):
 /// no sparse multi-range bitmap. A read beyond the high-water mark triggers a targeted fetch of
 /// the missing interval and blocks that reader until the bytes land.
 /// </para>
@@ -74,7 +74,7 @@ public sealed class CacheEntryHandle : IAsyncDisposable
         _currentPath = partPath;
 
         // Resume: if a .part file is already present, its length IS the contiguous extent
-        // (HANDOFF §6.2), so seed the tracked extent from it rather than assuming zero.
+        // (design-decisions §5.2), so seed the tracked extent from it rather than assuming zero.
         try
         {
             var info = new FileInfo(partPath);
@@ -154,7 +154,7 @@ public sealed class CacheEntryHandle : IAsyncDisposable
     /// Gets the number of bytes known to be present and contiguous from offset zero.
     /// </summary>
     /// <remarks>
-    /// HANDOFF §6.2: the contiguous extent is recoverable from the <c>.part</c> file's length,
+    /// design-decisions §5.2: the contiguous extent is recoverable from the <c>.part</c> file's length,
     /// so no separate index is needed. This is only sound because writes are strictly
     /// append-at-high-water-mark; see <see cref="AppendAsync"/>.
     /// </remarks>
@@ -217,7 +217,7 @@ public sealed class CacheEntryHandle : IAsyncDisposable
     /// happens during normal operation (the cache store keeps handles for the process lifetime),
     /// so using it as the guard would make every key that was ever written permanently
     /// un-evictable and the cache would grow without bound — silently defeating the size ceiling
-    /// required by HANDOFF §6.2 and the definition of done.
+    /// required by design-decisions §5.2 and the definition of done.
     /// </para>
     /// </remarks>
     public bool IsFillInProgress => _inFlightFill is { IsCompleted: false };
@@ -447,8 +447,8 @@ public sealed class CacheEntryHandle : IAsyncDisposable
 
             // Termination guard. Without this, a fetch that makes no progress (a peer that has
             // gone away, or one that keeps answering with zero bytes) leaves the extent
-            // unchanged and this loop spins forever. Fail with a clear signal instead — HANDOFF
-            // §8 requires an unreachable peer to fail fast, never to hang the player.
+            // unchanged and this loop spins forever. Fail with a clear signal instead — an
+            // unreachable peer must fail fast, never hang the player (design-decisions §7).
             if (TrackedExtent <= before)
             {
                 var stalledAt = TrackedExtent;
@@ -523,7 +523,7 @@ public sealed class CacheEntryHandle : IAsyncDisposable
             // flushToDisk: false pushes the buffer into the OS page cache, which is what readers
             // actually need, and costs a memory copy rather than a device write. Durability is
             // not required here: a crash mid-download leaves a short .part file, which is exactly
-            // the resumable state HANDOFF §6.2 describes.
+            // the resumable state design-decisions §5.2 describes.
         }
         finally
         {

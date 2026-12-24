@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Net.Mime;
 using System.Threading;
 using System.Threading.Tasks;
@@ -17,11 +18,11 @@ namespace Jellyfin.Plugin.P2PShare.Api;
 /// </summary>
 /// <remarks>
 /// <para>
-/// HANDOFF §5: only the manifest and the blob route are genuinely new; auth, item listing,
+/// design-decisions §4: only the manifest and the blob route are genuinely new; auth, item listing,
 /// metadata and images all reuse existing Jellyfin APIs.
 /// </para>
 /// <para>
-/// HANDOFF §4.6: plugin controllers are <b>not</b> <c>[Authorize]</c> by default, so every
+/// design-decisions §3.5: plugin controllers are <b>not</b> <c>[Authorize]</c> by default, so every
 /// action here carries one explicitly. This is a content-disclosure boundary.
 /// </para>
 /// </remarks>
@@ -76,9 +77,44 @@ public class PeerShareController : ControllerBase
             return StatusCode(StatusCodes.Status403Forbidden, "Sharing is not enabled on this server.");
         }
 
-        var document = await _shareService.BuildAsync(Configuration, cancellationToken).ConfigureAwait(false);
+        var document = await _shareService.BuildAsync(Configuration, ResolveGrantedLibraryIds(), cancellationToken)
+            .ConfigureAwait(false);
         Response.Headers.ETag = ShareService.ComputeETag(document);
         return document;
+    }
+
+    /// <summary>
+    /// Resolves the libraries the calling peer account has been granted.
+    /// </summary>
+    /// <returns>The granted library ids, or an empty collection when the account cannot be resolved.</returns>
+    /// <remarks>
+    /// <para>
+    /// The share list is a server-wide setting; the grant is per account. Handing the grant to
+    /// <see cref="ShareService.BuildAsync(PluginConfiguration, IEnumerable{Guid}?, CancellationToken)"/>
+    /// stops a peer granted one library from receiving manifest entries for the others.
+    /// </para>
+    /// <para>
+    /// This fails <b>closed</b>: an account that cannot be resolved, or whose grant cannot be
+    /// read, yields an empty collection and therefore an empty manifest. Falling back to "all
+    /// shared libraries" here would undo the fix precisely when the request is least understood.
+    /// </para>
+    /// <para>
+    /// In the intended configuration this changes nothing:
+    /// <see cref="PeerAccessValidator.IsAuthorizedPeer(ClaimsPrincipal?, PluginConfiguration?, out string)"/>
+    /// has already run and rejects any account whose grant is not a subset of the shared list.
+    /// Like the blob route's re-check, it is defence in depth against a validator regression or a
+    /// future caller that forgets the account.
+    /// </para>
+    /// </remarks>
+    private IReadOnlyList<Guid> ResolveGrantedLibraryIds()
+    {
+        var user = _validator.ResolveUser(User);
+        if (user is null)
+        {
+            return Array.Empty<Guid>();
+        }
+
+        return PeerAccessValidator.GetGrantedLibraryIds(user);
     }
 
     /// <summary>
