@@ -3,7 +3,7 @@
 #
 # Usage: ./docker/acceptance-test.sh
 #
-# These exercise the claims in HANDOFF §12 (definition of done) that can be checked without a
+# These exercise the claims in design-decisions §10 (definition of done) that can be checked without a
 # GUI client: range correctness, seeks into undownloaded territory, concurrent readers, and
 # the offline-peer behaviour.
 set -uo pipefail
@@ -94,6 +94,22 @@ echo "== 2. seek into UNDOWNLOADED territory =="
 # 2 GiB into a 2.7 GiB file: nothing there has been fetched yet on a fresh cache.
 SEEK_START=2147483648
 SEEK_END=$((SEEK_START + 4095))
+
+# The bytes served by the proxy are compared against this file directly, which is the only
+# assertion that proves the range logic returns the RIGHT bytes rather than plausible ones.
+#
+# This points at the rig's own media tree (docker/media), NOT at a copy elsewhere on the host.
+# The media used to live in a separate gift/ folder that this script read from; that folder was
+# removed precisely because it duplicated these bytes. Reading it here would have silently
+# produced an empty hash — `dd` on a missing file exits 0 with no output — and the two hash
+# checks below would then "fail" with a mismatch that looks like a range bug. Hence the explicit
+# existence check: fail loudly, and say why.
+SRC_MEDIA="${SRC_MEDIA:-docker/media/bob/Movies/The Holdovers (2023).mp4}"
+if [ ! -f "$SRC_MEDIA" ]; then
+    echo "FATAL: source media not found: $SRC_MEDIA" >&2
+    echo "       Set SRC_MEDIA=<path> to point at The Holdovers (2023).mp4." >&2
+    exit 1
+fi
 check "seek deep into the file returns the right range" \
     "$(hdr "$SEEK_START-$SEEK_END" | grep -i '^content-range' | tr -d '\r' | awk '{print $2, $3}')" \
     "bytes $SEEK_START-$SEEK_END/$SIZE"
@@ -107,13 +123,13 @@ echo "== 3. the seeked bytes are correct =="
 # Pull the same window from the source file directly and compare hashes. This is the only
 # assertion that proves the range logic returns the RIGHT bytes, not merely plausible ones.
 curl -sS -o /tmp/p2p-seek.bin "$STREAM" -H "$H" -H "Range: bytes=$SEEK_START-$SEEK_END" --max-time 300
-SRC_HASH=$(dd if="gift/The Holdovers (2023)/The Holdovers (2023).mp4" bs=1 skip="$SEEK_START" count=4096 2>/dev/null | sha256sum | awk '{print $1}')
+SRC_HASH=$(dd if="$SRC_MEDIA" bs=1 skip="$SEEK_START" count=4096 2>/dev/null | sha256sum | awk '{print $1}')
 GOT_HASH=$(sha256sum /tmp/p2p-seek.bin 2>/dev/null | awk '{print $1}')
 
 check "seeked bytes match the source file" "$GOT_HASH" "$SRC_HASH"
 
 echo
-echo "== 4. concurrent readers on one cache key (HANDOFF §8) =="
+echo "== 4. concurrent readers on one cache key (design-decisions §7) =="
 # Two independent randers at different offsets, simultaneously — the direct-play + ffmpeg case.
 curl -sS -o /tmp/p2p-c1.bin "$STREAM" -H "$H" -H 'Range: bytes=0-65535' --max-time 300 &
 P1=$!
@@ -122,9 +138,9 @@ P2=$!
 wait $P1 $P2
 
 C1=$(sha256sum /tmp/p2p-c1.bin 2>/dev/null | awk '{print $1}')
-C1WANT=$(dd if="gift/The Holdovers (2023)/The Holdovers (2023).mp4" bs=1 count=65536 2>/dev/null | sha256sum | awk '{print $1}')
+C1WANT=$(dd if="$SRC_MEDIA" bs=1 count=65536 2>/dev/null | sha256sum | awk '{print $1}')
 C2=$(sha256sum /tmp/p2p-c2.bin 2>/dev/null | awk '{print $1}')
-C2WANT=$(dd if="gift/The Holdovers (2023)/The Holdovers (2023).mp4" bs=1 skip=1048576 count=65536 2>/dev/null | sha256sum | awk '{print $1}')
+C2WANT=$(dd if="$SRC_MEDIA" bs=1 skip=1048576 count=65536 2>/dev/null | sha256sum | awk '{print $1}')
 
 check "concurrent reader A bytes correct" "$C1" "$C1WANT"
 check "concurrent reader B bytes correct" "$C2" "$C2WANT"
@@ -190,7 +206,7 @@ else
     FAIL=$((FAIL + 1))
 fi
 
-# An already-complete item must still play with the peer down (HANDOFF §6.2: stale, not deleted).
+# An already-complete item must still play with the peer down (design-decisions §5.2: stale, not deleted).
 CODE2=$(curl -sS -o /dev/null -w '%{http_code}' "$STREAM" -H "$H" -H 'Range: bytes=0-1023' --max-time 60)
 check "fully cached item still works with the peer offline" "$CODE2" "206"
 

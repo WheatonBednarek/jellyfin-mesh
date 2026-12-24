@@ -10,10 +10,12 @@ build/
 docker/data/
 docker/p2p-tokens.env
 
-# Test media. gift/ is ~13 GB of real video and docker/media/ holds hardlinks into it, so neither
-# belongs in version control: the repository would balloon permanently, and a clone would spend
-# minutes pulling content that has nothing to do with the plugin. The rig rebuilds its media links
-# from gift/, which is itself kept outside the repository.
+# Test media. docker/media/ is ~20 GB of real video, so it does not belong in version control:
+# the repository would balloon permanently, and a clone would spend minutes pulling content that
+# has nothing to do with the plugin. It is created locally by hand, not by any script here.
+#
+# gift/ is listed too so that a stale copy (an earlier duplicate media tree, since removed) can
+# never be committed by accident.
 gift/
 docker/media/
 

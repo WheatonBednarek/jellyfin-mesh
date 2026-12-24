@@ -57,21 +57,74 @@ if [ "${1:-}" = "all" ]; then
   echo "== package =="
   set -e
   version=$(sed -n 's/.*<Version>\(.*\)<\/Version>.*/\1/p' "$PLUGIN" | head -1)
-  out="dist/Jellyfin.Plugin.P2PShare_${version:-0.0.0.0}.zip"
+  version="${version:-0.0.0.0}"
   rm -rf build/pkg
-  mkdir -p dist build/pkg
-  cp src/Jellyfin.Plugin.P2PShare/bin/Release/net10.0/Jellyfin.Plugin.P2PShare.dll build/pkg/
+  mkdir -p dist
 
-  # `zip` is not present on every machine, so build the archive with Python, which is.
-  # Failing loudly matters here: a silently missing artifact looks like a successful release.
-  python3 - "$out" <<'PY'
+  # Drop archives from an older naming scheme or version. A stale zip left in dist/ looks like a
+  # release artifact and can be uploaded by mistake; the previous single-arch name
+  # (Jellyfin.Plugin.P2PShare_<version>.zip) is exactly that case.
+  rm -f dist/Jellyfin.Plugin.P2PShare_*.zip
+
+  # One archive per architecture.
+  #
+  # A single archive cannot serve both: the Windows native SQLite library is `e_sqlite3.dll`,
+  # and Jellyfin's PluginManager loads every `*.dll` under the plugin folder recursively
+  # (PluginManager.cs:895), so a foreign-architecture Windows native disables the entire plugin
+  # with BadImageFormatException. Packaging per RID keeps exactly one native in each archive.
+  #
+  # The whole build output is packaged, not just the plugin DLL: Microsoft.Data.Sqlite and the
+  # SQLitePCLRaw managed/provider assemblies are genuine dependencies the server does not
+  # provide, and omitting them made every archive fail at first SQLite use.
+  for rid in linux-x64 linux-arm64; do
+    echo
+    echo "-- packaging $rid --"
+    dotnet build "$PLUGIN" -c Release --nologo -v minimal -p:P2PShareRid="$rid"
+
+    outdir="src/Jellyfin.Plugin.P2PShare/bin/Release/net10.0"
+    pkgdir="build/pkg/$rid"
+    rm -rf "$pkgdir"
+    mkdir -p "$pkgdir"
+
+    # Everything except symbols and the build-time dependency manifest. The .pdb is
+    # developer-only, and deps.json describes a RID-specific layout the prune target has
+    # already flattened away.
+    find "$outdir" -maxdepth 1 -type f \
+      ! -name '*.pdb' ! -name '*.deps.json' -exec cp {} "$pkgdir/" \;
+
+    # Guard the two failure modes that produce a silently broken release: a missing native
+    # library (SQLite throws on first use) and an unpruned foreign native (plugin disabled).
+    native_count=$(find "$pkgdir" -maxdepth 1 \( -name '*.so' -o -name '*.dll' \) \
+      ! -name 'Jellyfin.Plugin.P2PShare.dll' ! -name 'Microsoft.Data.Sqlite.dll' \
+      ! -name 'SQLitePCLRaw.*.dll' | wc -l)
+    if [ ! -f "$pkgdir/Jellyfin.Plugin.P2PShare.dll" ]; then
+      echo "ERROR: plugin assembly missing from $pkgdir" >&2; exit 1
+    fi
+    if [ "$native_count" -ne 1 ]; then
+      echo "ERROR: expected exactly one native SQLite library in $pkgdir, found $native_count" >&2
+      find "$pkgdir" -maxdepth 1 \( -name '*.so' -o -name '*.dll' \) >&2
+      exit 1
+    fi
+    # The native must match the RID it is packaged for, or it loads and then faults at runtime.
+    want="x86-64"; [ "$rid" = "linux-arm64" ] && want="ARM aarch64"
+    got=$(file -b "$pkgdir"/*.so | head -1)
+    case "$got" in
+      *"$want"*) ;;
+      *) echo "ERROR: $rid archive holds the wrong native architecture: $got" >&2; exit 1 ;;
+    esac
+
+    out="dist/Jellyfin.Plugin.P2PShare_${version}_${rid}.zip"
+    rm -f "$out"
+    # `zip` is not present on every machine, so build the archive with Python, which is.
+    python3 - "$out" "$pkgdir" <<'PY'
 import os, sys, zipfile
-out = sys.argv[1]
+out, pkgdir = sys.argv[1], sys.argv[2]
 with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-    for name in sorted(os.listdir("build/pkg")):
-        z.write(os.path.join("build/pkg", name), name)
-print("wrote %s (%d bytes)" % (out, os.path.getsize(out)))
+    for name in sorted(os.listdir(pkgdir)):
+        z.write(os.path.join(pkgdir, name), name)
+print("wrote %s (%d bytes, %d files)" % (out, os.path.getsize(out), len(os.listdir(pkgdir))))
 PY
+  done
   set +e
 fi
 

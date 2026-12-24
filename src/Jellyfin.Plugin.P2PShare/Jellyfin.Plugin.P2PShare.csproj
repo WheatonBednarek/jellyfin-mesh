@@ -41,7 +41,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- The config page is served as an embedded resource (HANDOFF §10 phase 7). -->
+    <!-- The config page is served as an embedded resource. -->
     <EmbeddedResource Include="Configuration/configPage.html" />
   </ItemGroup>
 
@@ -89,7 +89,7 @@
   </Target>
 
   <!--
-    Flatten the native SQLite library.
+    Flatten the native SQLite library, for ONE architecture at a time.
 
     SQLitePCLRaw ships a `runtimes/<rid>/native/` tree containing native binaries for EVERY
     platform. Jellyfin's PluginManager enumerates `*.dll` under the plugin folder with
@@ -98,13 +98,41 @@
     throws BadImageFormatException ("Bad IL format") and the manager DISABLES THE ENTIRE PLUGIN.
     Verified at runtime: controllers returned 404 and the log showed exactly that error.
 
-    So the plugin must ship only the Linux native library it actually needs, placed at the root
-    next to the managed assembly, and the runtimes/ tree must be removed.
+    So the plugin must ship only the native library for the architecture it will run on, placed
+    at the root next to the managed assembly, and the runtimes/ tree must be removed.
+
+    WHY ONE RID AT A TIME is not negotiable: the Windows natives are `e_sqlite3.dll`, and the
+    enumeration above matches `*.dll` at any depth. Shipping Linux x64 *and* arm64 would be safe
+    (both are `.so`, which the glob ignores), but shipping both Windows natives would not. Since
+    a single archive therefore cannot carry every platform safely, the build produces one
+    archive per architecture and P2PShareRid selects which native is flattened. See build.sh.
   -->
+  <PropertyGroup>
+    <!-- linux-x64 keeps the historical behaviour; build.sh overrides this per package. -->
+    <P2PShareRid Condition="'$(P2PShareRid)' == ''">linux-x64</P2PShareRid>
+    <!--
+      Validated before use. The SQLitePCLRaw package ships ~30 RIDs (riscv64, s390x, ppc64le,
+      mips64, musl variants...), so a typo or an unsupported value would otherwise flatten a
+      native library for a platform nobody asked for and still report success — the archive then
+      fails at runtime on the user's machine instead of at build time here.
+
+      Deliberately a semicolon-delimited property compared with !Contains(): an item-based check
+      reads more naturally but MSBuild's .Contains() on an item list does not test membership the
+      way it looks like it does, and silently rejected every valid RID.
+    -->
+    <P2PShareSupportedRids>;linux-x64;linux-arm64;</P2PShareSupportedRids>
+  </PropertyGroup>
+
+  <Target Name="P2PShareValidateRid" BeforeTargets="P2PShareTrimServerAssemblies">
+    <Error Condition="!$(P2PShareSupportedRids.Contains(';$(P2PShareRid);'))"
+           Text="P2PShare: unsupported P2PShareRid '$(P2PShareRid)'. Supported: linux-x64, linux-arm64. Add the RID to P2PShareSupportedRids here and to the packaging loop in build.sh, including its expected architecture." />
+  </Target>
+
   <Target Name="P2PShareFlattenNativeSqlite" AfterTargets="P2PShareTrimServerAssemblies">
     <ItemGroup>
-      <!-- The container and any typical Jellyfin host is Linux x64. -->
-      <P2PShareNativeToKeep Include="$(OutputPath)runtimes/linux-x64/native/libe_sqlite3.so" />
+      <!-- e_sqlite3.dll on Windows, libe_sqlite3.so elsewhere — keep whichever this RID has. -->
+      <P2PShareNativeToKeep Include="$(OutputPath)runtimes/$(P2PShareRid)/native/libe_sqlite3.so" />
+      <P2PShareNativeToKeep Include="$(OutputPath)runtimes/$(P2PShareRid)/native/e_sqlite3.dll" />
       <P2PShareNativeTreeToDelete Include="$(OutputPath)runtimes" />
     </ItemGroup>
 
@@ -113,12 +141,12 @@
           Condition="Exists('%(P2PShareNativeToKeep.FullPath)')"
           SkipUnchangedFiles="true" />
 
-    <!-- Only remove the tree if we actually captured the library we need. -->
+    <!-- Only remove the tree if we actually captured a native library. -->
     <RemoveDir Directories="@(P2PShareNativeTreeToDelete)"
-               Condition="Exists('$(OutputPath)libe_sqlite3.so')" />
+               Condition="Exists('$(OutputPath)libe_sqlite3.so') Or Exists('$(OutputPath)e_sqlite3.dll')" />
 
-    <Error Condition="!Exists('$(OutputPath)libe_sqlite3.so')"
-           Text="P2PShare: libe_sqlite3.so was not produced; the plugin would fail at runtime when SQLite is first used. Check the SQLitePCLRaw.lib.e_sqlite3 package layout." />
-    <Message Importance="high" Text="P2PShare: flattened native SQLite; removed multi-RID runtimes/ tree" />
+    <Error Condition="!Exists('$(OutputPath)libe_sqlite3.so') And !Exists('$(OutputPath)e_sqlite3.dll')"
+           Text="P2PShare: no native SQLite library was produced for RID '$(P2PShareRid)'; the plugin would fail at runtime when SQLite is first used. Check the SQLitePCLRaw.lib.e_sqlite3 package layout and that the RID is spelled correctly." />
+    <Message Importance="high" Text="P2PShare: flattened native SQLite for $(P2PShareRid); removed multi-RID runtimes/ tree" />
   </Target>
 </Project>

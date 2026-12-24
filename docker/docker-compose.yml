@@ -8,7 +8,7 @@
 #
 # NETWORKING NOTE: this rig uses host networking with distinct ports rather than a user-defined
 # bridge. The sandbox this was authored in cannot create veth pairs, and host networking is also
-# the honest topology for this plugin anyway: HANDOFF §2 makes "peers must be mutually reachable"
+# the honest topology for this plugin anyway: design-decisions §1 makes "peers must be mutually reachable"
 # an explicit non-goal-defying requirement, so testing over real sockets on distinct ports
 # exercises exactly what production does.
 #
@@ -47,10 +47,18 @@ services:
       # disappears" requires deleting it from inside the container. A read-only mount made that
       # impossible (the delete failed with "Read-only file system").
       #
-      # The files here are HARDLINKS to gift/, so they cost no extra disk (link count 3: gift/,
-      # .scratch/gift-backup/, and this folder). Deleting through this mount removes only the link
-      # inside media/alice — the originals in gift/ and the backup survive, which is what makes
-      # destructive testing safe here.
+      # These files are independent copies (link count 1), one per title, and are the rig's only
+      # copy of the Simpsons episodes. Deleting through this mount therefore really deletes them
+      # — which is the point for destructive testing, but means a title removed from media/alice
+      # must be restored by hand. The movie files also exist in .scratch/gift-backup/, but that
+      # tree is scratch space, not a guaranteed backup.
+      #
+      # This folder used to be hardlinks into a gift/ directory, and an earlier version of this
+      # comment described that layout. It was never true at the time of writing — the link count
+      # was 1, not 3 — and gift/ has since been removed as a duplicate. If you re-add shared
+      # media, note that a hardlink cannot cross a Docker mount root: measured on this host it
+      # fails with EXDEV even between two mounts backing the same host directory, so hardlinking
+      # in from outside the mount does not work here.
       #
       # A real deployment should mount a peer's shared media read-only: the plugin never writes to
       # a peer's library, only to its own import path.
@@ -85,7 +93,7 @@ services:
       - ./data/bob/config:/config
       - ./data/bob/storage:/storage
       # Bob owns the other three.
-      # Writable and hardlinked, matching Alice: see the note above her media mount.
+      # Writable and independent copies, matching Alice: see the note above her media mount.
       - ./media/bob:/media/bob
       #
       # ONE library location, on purpose.
