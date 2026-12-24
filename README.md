@@ -357,3 +357,15 @@ build.
 Comments in this codebase explain **why**, usually citing the specific Jellyfin source path or
 the observed failure that motivated the code. Keep that up — several comments exist solely to stop
 someone from "simplifying" something that is load-bearing.
+
+## License
+
+Copyright (C) 2026 Wheaton Bednarek.
+
+Licensed under the **GNU General Public License, version 3 or later** (GPL-3.0-or-later). The full
+text is in [LICENSE](LICENSE).
+
+This is a strong copyleft licence: if you distribute a modified version, you must release your
+source under the same terms. Note the "or later" — the licence text in `LICENSE` is GPL-3.0
+verbatim, which is the unmodified document published by the FSF; the "or later" option is granted
+by the notice above, not by editing that file. Do not edit `LICENSE`.
