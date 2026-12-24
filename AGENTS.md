@@ -149,21 +149,38 @@ gitignored, so a release means uploading those zips as **GitHub Release assets**
 step rebuilds the plugin once per RID and fails if an archive is missing its native library,
 carries more than one, or carries the wrong architecture for its name.
 
-Jellyfin's one-click install path is a **custom plugin repository** — a `manifest.json` served
-over HTTP(S) and added under Dashboard → Plugins → Repositories. Details, a template, and the
-field-level rules are in the README's *Plugin repository install* section. Before touching that
-flow, know the three ways it fails silently:
+Jellyfin's one-click install path is a **custom plugin repository** — a manifest served over
+HTTP(S) and added under Dashboard → Plugins → Repositories. Two are committed at the repo root:
+`manifest.json` (linux-x64) and `manifest-arm.json` (linux-arm64), both served from
+`raw.githubusercontent.com/WheatonBednarek/jellyfin-mesh/main/`. The field-level rules and the
+install steps are in the README's *Custom repository* section. Before touching that flow, know the
+ways it fails silently:
 
 - The repository URL must serve **JSON**, not HTML. A git repo or `github.com/...` page URL returns
   HTML and is logged as "cannot locate the plugin manifest" with an empty catalogue. Use the
   `raw.githubusercontent.com` URL.
+- A **private repository silently breaks the whole route.** `raw.githubusercontent.com` serves no
+  private content, and release assets are hidden from anonymous requests, so every fetch 404s and
+  Jellyfin reports an empty catalogue with no error shown to the user. This repo must stay public,
+  and `gh release download` will not reveal the problem because it authenticates. Test with a plain
+  unauthenticated `curl`.
 - `targetAbi` is a **minimum** server version (`if (ApplicationVersion >= targetAbi) keep; else
   remove`), not a maximum. For this plugin it must be `12.4.0.0`.
 - `checksum` is **MD5**, not SHA-256. `name` is used verbatim as the install folder name and
   `guid` must equal `Plugin.Id`.
 
-The repository route is **not yet published**, and the repo has no git remote configured. Do not
-document install steps as if it were live.
+**Jellyfin's manifest format has no architecture field, so the two manifests cannot coexist on one
+server.** A `versions` entry carries one `sourceUrl` and one `checksum`. Identity is `name` + `guid`
+(`InstallationManager.GetAvailablePackages`), both of which must be identical to `Plugin.Id` and the
+install folder, so Jellyfin merges the two entries into one rather than offering a choice. Do not
+try to separate them by version: same `guid` with a different version is exactly what
+`PluginManager.ProcessAlternative` treats as an older version to supersede, and the install target
+comes from `name` (`Path.Combine(PluginsPath, package.Name)`) with the existing directory deleted
+before extraction — so installing the "newer" build overwrites the other architecture in place.
+Users register exactly one repository; ARM users take `manifest-arm.json` instead.
+
+A release means bumping `<Version>`, running `./build.sh all`, uploading both zips as GitHub Release
+assets, and updating the `sourceUrl`/`checksum` in **both** manifests.
 
 ## Style
 
