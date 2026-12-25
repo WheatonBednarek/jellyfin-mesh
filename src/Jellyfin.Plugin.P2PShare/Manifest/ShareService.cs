@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -127,15 +128,29 @@ public sealed class ShareService
                 continue;
             }
 
-            foreach (var item in EnumerateShareableItems(folder))
+            // One synchronous stat per file over a distant NFS mount can outlast the
+            // reverse proxy timeout. Overlap only the file metadata reads. Keep
+            // Jellyfin's library traversal, metadata services, hashes and output in order.
+            var options = new ParallelOptions { MaxDegreeOfParallelism = 16, CancellationToken = cancellationToken };
+            foreach (var batch in EnumerateShareableItems(folder).Chunk(128))
             {
-                cancellationToken.ThrowIfCancellationRequested();
-
-                var manifestItem = await BuildItemAsync(item, folder.Path, configuration, cancellationToken)
-                    .ConfigureAwait(false);
-
-                if (manifestItem is not null)
+                var files = new FileInfo?[batch.Length];
+                await Parallel.ForEachAsync(Enumerable.Range(0, batch.Length), options, (index, _) =>
                 {
+                    files[index] = ReadFileInfo(batch[index].Path);
+                    return ValueTask.CompletedTask;
+                }).ConfigureAwait(false);
+
+                for (var index = 0; index < batch.Length; index++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (files[index] is not { } file)
+                    {
+                        continue;
+                    }
+
+                    var manifestItem = await BuildItemAsync(batch[index], file, folder.Path, configuration, cancellationToken)
+                        .ConfigureAwait(false);
                     items.Add(manifestItem);
                 }
             }
@@ -218,29 +233,33 @@ public sealed class ShareService
         }
     }
 
-    private async Task<ManifestItem?> BuildItemAsync(
-        BaseItem item,
-        string? libraryRoot,
-        PluginConfiguration configuration,
-        CancellationToken cancellationToken)
+    private FileInfo? ReadFileInfo(string? path)
     {
-        var path = item.Path;
-        if (string.IsNullOrEmpty(path) || !File.Exists(path))
+        if (string.IsNullOrEmpty(path))
         {
             return null;
         }
 
-        FileInfo info;
         try
         {
-            info = new FileInfo(path);
+            var info = new FileInfo(path);
+            return info.Exists ? info : null;
         }
-        catch (IOException ex)
+        catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException or NotSupportedException)
         {
             _logger.LogWarning(ex, "Cannot stat {Path}; skipping from manifest", path);
             return null;
         }
+    }
 
+    private async Task<ManifestItem> BuildItemAsync(
+        BaseItem item,
+        FileInfo info,
+        string? libraryRoot,
+        PluginConfiguration configuration,
+        CancellationToken cancellationToken)
+    {
+        var path = item.Path!;
         var relative = BuildRelativePath(libraryRoot, path);
         var signature = ContentIdentity.ComputeSignature(relative, info.Length, info.LastWriteTimeUtc);
 
