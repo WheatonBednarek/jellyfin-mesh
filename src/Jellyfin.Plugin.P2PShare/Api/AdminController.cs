@@ -127,14 +127,16 @@ public class AdminController : ControllerBase
             cancellationToken.ThrowIfCancellationRequested();
 
             var name = string.IsNullOrWhiteSpace(peer.Name) ? peer.BaseUrl : peer.Name;
+            var id = peer.ResolvePeerId();
             try
             {
                 var ok = await _manifestService.SyncPeerAsync(peer, cancellationToken).ConfigureAwait(false);
-                var count = ok ? _manifestCache.GetItemsForPeer(peer.ResolvePeerId()).Count : 0;
+                var count = _manifestCache.GetPeerSummary(id).ItemCount;
 
                 results.Add(new PeerSyncResult
                 {
                     Name = name,
+                    ServerId = id,
                     Success = ok,
                     ItemCount = count,
                     Message = ok ? "Synced." : "Unreachable, or the credentials were rejected."
@@ -148,11 +150,13 @@ public class AdminController : ControllerBase
             {
                 // One bad peer must not abort the whole sync (design-decisions §10).
                 _logger.LogWarning(ex, "Manual sync failed for peer {Peer}", name);
+                await _manifestCache.MarkUnreachableAsync(id, ex.Message).ConfigureAwait(false);
                 results.Add(new PeerSyncResult
                 {
                     Name = name,
+                    ServerId = id,
                     Success = false,
-                    ItemCount = 0,
+                    ItemCount = _manifestCache.GetPeerSummary(id).ItemCount,
 
                     // A classified message, never ex.Message: raw exception text from the HTTP
                     // stack carries absolute filesystem paths, internal hostnames and ports into
@@ -179,7 +183,7 @@ public class AdminController : ControllerBase
         foreach (var peer in configuration.Peers)
         {
             var id = peer.ResolvePeerId();
-            var items = _manifestCache.GetItemsForPeer(id);
+            var summary = _manifestCache.GetPeerSummary(id);
 
             rows.Add(new PeerStatusResponse
             {
@@ -187,8 +191,9 @@ public class AdminController : ControllerBase
                 ServerId = id,
                 Enabled = peer.Enabled,
                 HasToken = !string.IsNullOrEmpty(peer.AccessToken),
-                ItemCount = items.Count,
-                LastItemSeenUtc = items.Count > 0 ? items.Max(i => i.LastSeenAt) : null
+                ItemCount = summary.ItemCount,
+                LastItemSeenUtc = summary.LastItemSeenUtc,
+                LastSyncUtc = summary.LastSyncUtc
             });
         }
 
@@ -376,10 +381,13 @@ public class PeerSyncResult
     /// <summary>Gets or sets the peer's display name.</summary>
     public string Name { get; set; } = string.Empty;
 
+    /// <summary>Gets or sets the peer server id.</summary>
+    public string ServerId { get; set; } = string.Empty;
+
     /// <summary>Gets or sets a value indicating whether the sync succeeded.</summary>
     public bool Success { get; set; }
 
-    /// <summary>Gets or sets how many items the peer advertises.</summary>
+    /// <summary>Gets or sets how many items are known from this peer.</summary>
     public int ItemCount { get; set; }
 
     /// <summary>Gets or sets a human-readable outcome.</summary>
@@ -406,6 +414,9 @@ public class PeerStatusResponse
 
     /// <summary>Gets or sets when an item was last seen from this peer.</summary>
     public DateTime? LastItemSeenUtc { get; set; }
+
+    /// <summary>Gets or sets the time of the last successful sync.</summary>
+    public DateTime? LastSyncUtc { get; set; }
 }
 
 /// <summary>A planned import destination.</summary>

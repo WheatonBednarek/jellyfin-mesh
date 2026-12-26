@@ -162,12 +162,17 @@ against the catalogue hash.
 2. Plugin returns `MediaSourceInfo` per §3.1, `Path` → `/P2PShare/Stream/{cacheKey}`.
 3. Jellyfin decides direct-play vs transcode from the supplied streams — **no probe against the peer**.
 4. Jellyfin proxies the client request (forwarding `Range`) to the endpoint.
-5. Plugin opens a Range request to the owning peer, writes to `cache/<hash>.part` **and** relays to
-   the client simultaneously.
-6. Seeking into undownloaded territory issues a targeted Range fetch for that interval.
+5. For linear playback the proxy waits for up to 256 KiB, then serves flushed bytes from
+   the growing file. Readers at the current end wait for the next append. One writer
+   reads ahead in windows of up to 64 MiB inside the response bounds. A cancelled reader
+   can leave without cancelling a different reader's download.
+6. For a seek beyond the cached prefix the proxy requests the exact interval, checks
+   the peer's 206 response and relays it without writing a hole. Subsequent linear
+   playback can still complete the cache from its original end.
 
-**Only extend a single contiguous high-water mark from zero.** Sparse multi-range caching brings a
-bitmap, more failure modes, and no benefit for linear playback.
+The proxy reports the original length on HEAD without downloading media. GET returns
+200 for the whole file or 206 for a single range. If a legacy manifest omits the size,
+the first GET probes one byte to discover the total before promising a response length.
 
 ### 5.2 Cache lifecycle
 
