@@ -111,22 +111,23 @@ The **peer server ID matters**: Jellyfin permits only one token per (user, devic
 device id would make two peers evict each other's sessions. The plugin derives a stable, distinct
 device id per peer.
 
-Save the configuration. To sync immediately, run **Sync shared item manifests from peers**
-in Scheduled Tasks or use the admin endpoint `POST /P2PShare/Sync`. Check the result in
-`GET /P2PShare/Peers/Status`, then open **My Media → Shared**. A single peer's titles
-appear directly in Shared. With several peers, choose the relevant library folder.
+Save the configuration, then select **Sync now**. The button uses the saved settings
+for all enabled peers and reports each result separately. Scheduled Tasks and
+`POST /P2PShare/Sync` also work. In `GET /P2PShare/Peers/Status`, `LastSyncUtc` advances
+on every successful sync. `LastItemSeenUtc` reflects the last catalogue rewrite.
 
-The manifest includes individual episodes. The first page in Shared lists series and
-season folders, so its total may differ. Verify a later page and open a season as well.
+Open **My Media → Shared**. With multiple peers, select a library. The manifest counts
+individual episodes, while Shared lists one folder per series. Open a series to see
+its seasons, then open a season to check the episodes. Also verify a later page of films.
 The first load of a large library can take several minutes while Jellyfin indexes it.
 
 ## Daily operation
 
 - **Manifests refresh daily** (02:00) and once at startup. Unreachable peers are reported and
   skipped; they never fail the run.
-- **First play** of a remote item downloads from the peer while streaming. Seeking into
-  not-yet-downloaded regions triggers a targeted fetch for exactly that interval.
-- **Later plays** are local and instant, and keep working if the peer goes offline.
+- **First play** streams while caching from the beginning. A seek beyond the cached
+  prefix relays just that range. The skipped bytes stay uncached.
+- **Later plays** work offline for complete, verified files.
 - **Cache trimming** runs nightly (04:00). Least-recently-played items go first. Pinned items,
   imported items, and anything currently being watched are never removed.
 - **Import** happens on watch-stop (after a short grace period) and in a nightly sweep (03:00).
@@ -177,7 +178,8 @@ that scrape and appear alongside your own media.
 | Peer sees libraries you did not grant | `EnableAllFolders` is still `true` on their account. It defaults to true — set it false. |
 | Playback fails immediately | Peer unreachable. Cached items still work; uncached ones fail fast by design rather than hanging. |
 | Import lands nothing | Check `/P2PShare/Import/Plan`; a missing series name or season/episode number blocks TV naming by design. |
-| Whole-file transcodes instead of direct play | The manifest's stream metadata did not match the client profile, or the source codec is unsupported. DirectStream (remux) is disabled server-wide in Jellyfin 12.x, so the fallback is a full transcode. |
+| Blurry picture | Compare the source dimensions and video bitrate in the playback source with the output in Playback Info. A width of 720 pixels alone does not mean 720p. Clients can retain older descriptions on existing titles. |
+| Unexpected transcode | Check the transcode reason and selected subtitle. A client that cannot display embedded bitmap subtitles may need to burn them into the picture. Compare playback with subtitles off. |
 
 ## Verification status
 

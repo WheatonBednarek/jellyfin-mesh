@@ -73,17 +73,21 @@ Peers are paired with a dedicated Jellyfin account. Set this up once on each sid
 3. Restrict the account to the libraries you are sharing. If you leave Jellyfin's default library
    access in place, the peer account can reach your entire server.
 4. Exchange the username, password, and your Server ID with your peer, out of band.
-5. Save the peer on the configuration page. Run **Sync shared item manifests from peers**
-   in Scheduled Tasks and open **My Media → Shared**.
+5. Save the peer on the configuration page and select **Sync now**. Check the item count
+   and last successful sync for each peer, then open **My Media → Shared**.
 
 The full runbook, including the rest of the `UserPolicy` to apply, is in
 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 ## Using it
 
-- **First play** streams from the peer while downloading. Seeking into a part that has not
-  downloaded yet fetches exactly that interval.
-- **Later plays** are local and instant, and keep working while the peer is offline.
+- **Source quality** shows the original dimensions, video codec and video bitrate when
+  supplied by the peer. Newly indexed video descriptions and the playback source name
+  carry this information. Some clients hide the name when only one source is available.
+- **First play** starts after at most 256 KiB of new data for a sequential request.
+  Seeking past the downloaded portion fetches the requested interval directly.
+- **Later plays** work offline once the entire file has been cached and verified.
+  Seeking straight to the end does not fill the skipped portion.
 - **Import** turns a finished download into a library item. Turn on dry run and check
   `/P2PShare/Import/Plan` to see the paths before anything is written.
 - **Auto-import uses permanent storage.** It is on by default per peer, with a size cap, and
@@ -120,10 +124,10 @@ Admin endpoints, all requiring elevation:
 |---|---|
 | `GET /P2PShare/Status` | Plugin and cache status |
 | `POST /P2PShare/Sync` | Force a manifest sync |
-| `GET /P2PShare/Peers/Status` | Per-peer reachability and last error |
+| `GET /P2PShare/Peers/Status` | Saved peer status, item count and last successful sync |
 | `GET /P2PShare/Import/Plan` | Dry run — the path each item would be written to |
 | `POST /P2PShare/Import/Run` | Run the import now |
-| `GET /P2PShare/Diagnostics/Fetches` | In-flight peer fetches |
+| `GET /P2PShare/Diagnostics/Fetches` | Peer fetch and read-ahead counters |
 
 Peer-facing endpoints:
 
@@ -159,8 +163,8 @@ Do not expect these, and read [design-decisions.md](docs/design-decisions.md) be
 - Cache encryption at rest (it fights range serving, and the key would live on the same box — use
   full-disk encryption)
 - Subtitle sidecars. Embedded subtitles only; mux subtitles into the container to share them.
-- Hiding duplicates. Local and remote copies stay separate entries, with an optional "you may
-  already own this" badge.
+- Merging local and remote items. A peer can hide titles matched by provider ID or show
+  an ownership badge while keeping the entries separate.
 
 ## Building from source
 

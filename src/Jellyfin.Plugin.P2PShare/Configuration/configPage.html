@@ -42,6 +42,11 @@
                     </p>
 
                     <div id="peersList"></div>
+                    <button is="emby-button" type="button" id="syncPeersButton" class="raised">
+                        <span>Sync now</span>
+                    </button>
+                    <div id="syncMessage" class="fieldDescription" role="status" aria-live="polite"></div>
+                    <p class="fieldDescription">Sync uses saved peer settings. Save changes before syncing.</p>
 
                     <button is="emby-button" type="button" id="addPeerButton"
                             class="raised block">
@@ -165,12 +170,23 @@
 
             // ---- peers -------------------------------------------------------
 
+            function peerOrigin(url) {
+                try { return new URL(url).origin; } catch (e) { return null; }
+            }
+
+            function sameOrigin(a, b) {
+                var origin = peerOrigin(a);
+                return origin !== null && origin === peerOrigin(b);
+            }
+
             function renderPeer(peer, index) {
                 var wrapper = document.createElement('div');
                 wrapper.className = 'p2pPeer';
                 wrapper.style.border = '1px solid rgba(255,255,255,0.1)';
                 wrapper.style.padding = '1em';
                 wrapper.style.marginBottom = '1em';
+                wrapper.savedPeer = peer;
+                wrapper.savedIndex = index;
 
                 wrapper.innerHTML =
                     '<div class="inputContainer">' +
@@ -211,6 +227,7 @@
                     '  <input type="checkbox" is="emby-checkbox" data-field="hideOwnedItems" />' +
                     '  <span>Hide items I may already own (off by default)</span>' +
                     '</label>' +
+                    '<div class="fieldDescription" data-field="status" role="status">Status unavailable until saved.</div>' +
                     '<button is="emby-button" type="button" class="raised" ' +
                     '        data-action="remove">' +
                     '  <span>Remove this peer</span>' +
@@ -225,6 +242,25 @@
                 wrapper.querySelector('[data-field="autoImport"]').checked = peer.AutoImport !== false;
                 wrapper.querySelector('[data-field="hideOwnedItems"]').checked = !!peer.HideOwnedItems;
 
+                var lastOrigin = peerOrigin(peer.BaseUrl);
+                wrapper.credentialEdits = { username: false, password: false };
+                ['username', 'password'].forEach(function (field) {
+                    wrapper.querySelector('[data-field="' + field + '"]').addEventListener('input', function () {
+                        wrapper.credentialEdits[field] = true;
+                    });
+                });
+                wrapper.querySelector('[data-field="baseUrl"]').addEventListener('input', function () {
+                    var nextOrigin = peerOrigin(this.value);
+                    if (wrapper.savedPeer.BaseUrl && nextOrigin !== lastOrigin) {
+                        lastOrigin = nextOrigin;
+                        wrapper.querySelector('[data-field="username"]').value = '';
+                        wrapper.querySelector('[data-field="password"]').value = '';
+                        wrapper.credentialEdits = { username: false, password: false };
+                        wrapper.querySelector('[data-field="status"]').textContent =
+                            'New server address: enter its credentials and save before syncing.';
+                    }
+                });
+
                 wrapper.querySelector('[data-action="remove"]').addEventListener('click', function () {
                     wrapper.remove();
                 });
@@ -232,7 +268,7 @@
                 return wrapper;
             }
 
-            function readPeers() {
+            function readPeers(currentPeers) {
                 var peers = [];
                 var nodes = document.querySelectorAll('#peersList .p2pPeer');
 
@@ -240,16 +276,32 @@
                     var node = nodes[i];
                     var get = function (f) { return node.querySelector('[data-field="' + f + '"]'); };
 
-                    peers.push({
+                    var original = node.savedPeer || {};
+                    var matches = currentPeers.filter(function (candidate) {
+                        return candidate.BaseUrl === original.BaseUrl && candidate.ServerId === original.ServerId;
+                    });
+                    var saved = matches.length === 1 ? matches[0] : Object.assign({}, original, { AccessToken: '' });
+                    var unchangedOrigin = sameOrigin(original.BaseUrl, get('baseUrl').value);
+                    var changedExistingOrigin = !!original.BaseUrl && !unchangedOrigin;
+                    var result = Object.assign({}, saved);
+                    if (changedExistingOrigin) {
+                        result.DeviceId = '';
+                    }
+                    if (!unchangedOrigin || get('username').value !== original.Username ||
+                        get('password').value !== original.Password) {
+                        result.AccessToken = '';
+                    }
+                    Object.assign(result, {
                         Name: get('name').value,
                         BaseUrl: get('baseUrl').value,
                         ServerId: get('serverId').value,
-                        Username: get('username').value,
-                        Password: get('password').value,
+                        Username: changedExistingOrigin && !node.credentialEdits.username ? '' : get('username').value,
+                        Password: changedExistingOrigin && !node.credentialEdits.password ? '' : get('password').value,
                         Enabled: get('enabled').checked,
                         AutoImport: get('autoImport').checked,
                         HideOwnedItems: get('hideOwnedItems').checked
                     });
+                    peers.push(result);
                 }
 
                 return peers;
@@ -334,11 +386,15 @@
 
                         var label = document.createElement('label');
                         label.className = 'checkboxContainer';
-                        label.innerHTML =
-                            '<input type="checkbox" is="emby-checkbox" data-library-id="' + id + '"' +
-                            (checked ? ' checked' : '') + ' />' +
-                            '<span></span>';
-                        label.querySelector('span').textContent = folder.Name;
+                        var checkbox = document.createElement('input');
+                        checkbox.type = 'checkbox';
+                        checkbox.setAttribute('is', 'emby-checkbox');
+                        checkbox.setAttribute('data-library-id', id);
+                        checkbox.checked = checked;
+                        var name = document.createElement('span');
+                        name.textContent = folder.Name;
+                        label.appendChild(checkbox);
+                        label.appendChild(name);
                         container.appendChild(label);
                     });
                 }).catch(function () {
@@ -369,8 +425,8 @@
 
                     var list = document.querySelector('#peersList');
                     list.innerHTML = '';
-                    config.Peers.forEach(function (peer) {
-                        list.appendChild(renderPeer(peer));
+                    config.Peers.forEach(function (peer, index) {
+                        list.appendChild(renderPeer(peer, index));
                     });
 
                     document.querySelector('#shareEnabled').checked = !!config.Share.Enabled;
@@ -384,6 +440,7 @@
 
                     renderLibraries(config);
                     loadCacheUsage();
+                    loadPeerStatus();
 
                     return config;
                 });
@@ -409,7 +466,8 @@
                 }
 
                 return apiClient().getPluginConfiguration(pluginId).then(function (config) {
-                    config.Peers = readPeers();
+                    var savedNodes = Array.from(document.querySelectorAll('#peersList .p2pPeer'));
+                    config.Peers = readPeers(config.Peers || []);
                     config.Share = config.Share || {};
                     config.Share.Enabled = document.querySelector('#shareEnabled').checked;
                     config.Share.LibraryIds = readLibraryIds();
@@ -429,19 +487,79 @@
                     });
 
                     return apiClient().updatePluginConfiguration(pluginId, config).then(function () {
+                        savedNodes.forEach(function (node, index) {
+                            node.savedPeer = config.Peers[index];
+                            node.savedIndex = index;
+                        });
                         showMessage('Saved.', false);
-                        Dashboard.processPluginConfigurationUpdateResult();
+                        loadPeerStatus();
                     });
                 }).catch(function () {
                     showMessage('Could not save the configuration.', true);
                 });
             }
 
+            function loadPeerStatus(syncResults) {
+                return apiClient().getJSON(apiClient().getUrl('P2PShare/Peers/Status')).then(function (rows) {
+                    document.querySelectorAll('#peersList .p2pPeer').forEach(function (node) {
+                        var status = rows[node.savedIndex];
+                        if (node.savedIndex === null || !status) { return; }
+                        var count = status.ItemCount;
+                        var date = status.LastSyncUtc ? new Date(status.LastSyncUtc) : null;
+                        var lastSync = date && !isNaN(date.getTime()) ? date.toLocaleString() : 'unknown';
+                        var outcome = (syncResults || []).filter(function (result) {
+                            return result.ServerId === status.ServerId;
+                        });
+                        var detail = outcome.length === 1
+                            ? ' · ' + (outcome[0].Success ? 'Sync succeeded.' : outcome[0].Message)
+                            : '';
+                        node.querySelector('[data-field="status"]').textContent =
+                            (status.Enabled ? 'Saved: enabled' : 'Saved: disabled') + ' · ' + count +
+                            (count === 1 ? ' item' : ' items') + ' known · Last sync: ' + lastSync + detail;
+                    });
+                }).catch(function () {
+                    document.querySelectorAll('#peersList .p2pPeer [data-field="status"]').forEach(function (el) {
+                        el.textContent = 'Peer status unavailable.';
+                    });
+                });
+            }
+
+            function syncPeers() {
+                var button = document.querySelector('#syncPeersButton');
+                var message = document.querySelector('#syncMessage');
+                button.disabled = true;
+                button.querySelector('span').textContent = 'Syncing…';
+                message.textContent = 'Syncing saved peers…';
+                apiClient().ajax({
+                    type: 'POST',
+                    url: apiClient().getUrl('P2PShare/Sync'),
+                    dataType: 'json'
+                }).then(function (result) {
+                    var peers = result.Peers || [];
+                    if (!peers.length) {
+                        message.textContent = 'No enabled peers to sync.';
+                    } else {
+                        message.textContent = peers.map(function (peer) {
+                            return peer.Name + ': ' + (peer.Success
+                                ? 'Synced ' + peer.ItemCount + (peer.ItemCount === 1 ? ' item.' : ' items.')
+                                : peer.Message);
+                        }).join(' ');
+                    }
+                    return loadPeerStatus(peers);
+                }).catch(function () {
+                    message.textContent = 'Sync could not be completed. Check the server log and try again.';
+                }).then(function () {
+                    button.disabled = false;
+                    button.querySelector('span').textContent = 'Sync now';
+                });
+            }
+
+            document.querySelector('#syncPeersButton').addEventListener('click', syncPeers);
             document.querySelector('#p2pShareForm').addEventListener('submit', saveConfig);
 
             document.querySelector('#addPeerButton').addEventListener('click', function () {
                 document.querySelector('#peersList')
-                    .appendChild(renderPeer({ Enabled: true, AutoImport: true }, 0));
+                    .appendChild(renderPeer({ Enabled: true, AutoImport: true }, null));
             });
 
             loadConfig();
