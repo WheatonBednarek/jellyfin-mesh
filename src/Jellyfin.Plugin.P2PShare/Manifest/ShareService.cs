@@ -417,6 +417,7 @@ public sealed class ShareService
     private static string ClassifyKind(BaseItem item) => item switch
     {
         MediaBrowser.Controller.Entities.TV.Episode => "Episode",
+        MediaBrowser.Controller.Entities.Audio.Audio => "Audio",
         Video => "Movie",
         _ => "Video"
     };

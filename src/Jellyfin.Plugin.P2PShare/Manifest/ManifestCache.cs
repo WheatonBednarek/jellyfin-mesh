@@ -237,6 +237,21 @@ public sealed class ManifestCache
             + "ORDER BY name COLLATE NOCASE, cache_key",
             command => command.Parameters.AddWithValue("$peer", peerServerId));
 
+    internal IReadOnlyList<StoredManifestItem> GetItemsByKeys(IEnumerable<string> keys, IEnumerable<string> peers)
+        => Query(
+            """
+            SELECT cache_key, peer_server_id, peer_item_id, name, kind, size_bytes, payload_json, last_seen_at
+            FROM manifest_item
+            WHERE peer_server_id IN (SELECT value FROM json_each($peers))
+              AND cache_key IN (SELECT value FROM json_each($keys))
+            ORDER BY peer_server_id
+            """,
+            command =>
+            {
+                command.Parameters.AddWithValue("$peers", JsonSerializer.Serialize(peers));
+                command.Parameters.AddWithValue("$keys", JsonSerializer.Serialize(keys));
+            });
+
     // Filter on manifest columns before deserializing. Opening one season
     // should not load every film, cast list and episode the peer advertises.
     internal IReadOnlyList<StoredManifestItem> GetSeriesItems(string peerServerId, string series, int? season)

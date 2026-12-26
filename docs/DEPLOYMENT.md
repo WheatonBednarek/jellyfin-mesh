@@ -106,6 +106,7 @@ On each side, add a peer with:
 | Base URL | `https://alice.example:8920` |
 | Peer server ID | The peer's Server ID — used to keep your session distinct from other peers' |
 | Username / Password | The `peer-*` account the peer created for you |
+| Hide items already in my library | Optional. Hides local matches from this peer and skips seasons with no remaining episodes. |
 
 The **peer server ID matters**: Jellyfin permits only one token per (user, device), so a shared
 device id would make two peers evict each other's sessions. The plugin derives a stable, distinct
@@ -120,6 +121,10 @@ Open **My Media → Shared**. With multiple peers, select a library. The manifes
 individual episodes, while Shared lists one folder per series. Open a series to see
 its seasons, then open a season to check the episodes. Also verify a later page of films.
 The first load of a large library can take several minutes while Jellyfin indexes it.
+After a local import or a visibility change, reopen Shared to refresh the listing.
+The source label uses the dimensions supplied by the peer. Open a file to see the
+codec and bitrate, or its size when stream metadata is unavailable. Quality labels
+are applied to outgoing responses so older items keep their IDs and watch state.
 
 ## Daily operation
 
@@ -178,7 +183,7 @@ that scrape and appear alongside your own media.
 | Peer sees libraries you did not grant | `EnableAllFolders` is still `true` on their account. It defaults to true — set it false. |
 | Playback fails immediately | Peer unreachable. Cached items still work; uncached ones fail fast by design rather than hanging. |
 | Import lands nothing | Check `/P2PShare/Import/Plan`; a missing series name or season/episode number blocks TV naming by design. |
-| Blurry picture | Compare the source dimensions and video bitrate in the playback source with the output in Playback Info. A width of 720 pixels alone does not mean 720p. Clients can retain older descriptions on existing titles. |
+| Blurry picture | Compare the source dimensions and video bitrate in the playback source with the output in Playback Info. A width of 720 pixels alone does not mean 720p. If the peer supplies no dimensions, the listing shows **Quality unknown**. |
 | Unexpected transcode | Check the transcode reason and selected subtitle. A client that cannot display embedded bitmap subtitles may need to burn them into the picture. Compare playback with subtitles off. |
 
 ## Verification status

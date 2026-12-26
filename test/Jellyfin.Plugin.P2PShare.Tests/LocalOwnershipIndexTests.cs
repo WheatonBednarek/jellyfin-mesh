@@ -6,6 +6,7 @@ using Jellyfin.Plugin.P2PShare.Channel;
 using Jellyfin.Plugin.P2PShare.Manifest;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Controller.Entities.TV;
 using Xunit;
 
 namespace Jellyfin.Plugin.P2PShare.Tests;
@@ -103,6 +104,191 @@ public class LocalOwnershipIndexTests
             _ => throw new InvalidOperationException("No title IDs to match."));
 
         Assert.Null(index.Find(remote));
+    }
+
+    [Fact]
+    public void AudioCannotMatchALocalVideoWithTheSameProviderId()
+    {
+        var movie = Remote("Tmdb", "42");
+        var audio = Remote("Tmdb", "42");
+        audio.Kind = "Audio";
+        var local = Local("Tmdb", "42");
+        var index = Index([movie, audio], local);
+        Assert.Null(index.Find(audio));
+        Assert.Same(local, index.Find(movie));
+    }
+
+    [Fact]
+    public void SharedTracksRequireATrackIdAndExcludeAlbumsAndOtherChannels()
+    {
+        var remote = Remote("MusicBrainzTrack", "first");
+        remote.Kind = "Audio";
+        remote.ProviderIds["MusicBrainzAlbum"] = "album";
+        var local = new MediaBrowser.Controller.Entities.Audio.Audio();
+        local.ProviderIds["MusicBrainzAlbum"] = "album";
+        Assert.Null(Index([remote], local).Find(remote));
+        local.ProviderIds["MusicBrainzTrack"] = "first";
+        Assert.Same(local, Index([remote], local).Find(remote));
+        local.ChannelId = Guid.NewGuid();
+        Assert.Null(Index([remote], local).Find(remote));
+    }
+
+    [Fact]
+    public void SameProviderNumberIsScopedToMediaKindAndEpisodeNumber()
+    {
+        var movie = Remote("Tmdb", "42");
+        movie.Kind = "Movie";
+        var episode = RemoteEpisode(2, 1);
+        var sibling = RemoteEpisode(2, 2);
+        var otherSeason = RemoteEpisode(1, 1);
+        var owned = new Episode { ParentIndexNumber = 2, IndexNumber = 1 };
+        owned.ProviderIds["Tmdb"] = "42";
+        var remotes = new[] { movie, episode, sibling, otherSeason };
+
+        var index = Index(remotes, owned);
+        Assert.Null(index.Find(movie));
+        Assert.Same(owned, index.Find(episode));
+        Assert.Null(index.Find(sibling));
+        Assert.Null(index.Find(otherSeason));
+
+        var film = Local("Tmdb", "42");
+        index = Index(remotes, film);
+        Assert.Same(film, index.Find(movie));
+        Assert.Null(index.Find(episode));
+    }
+
+    [Theory]
+    [InlineData("TmdbSeries")]
+    [InlineData("TvdbSeason")]
+    [InlineData("AniList")]
+    [InlineData("MyAnimeList")]
+    public void SeriesAndSeasonIdsAloneNeverIdentifyAnEpisode(string provider)
+    {
+        var remote = Remote(provider, "42");
+        remote.Kind = "Episode";
+        var local = new Episode();
+        local.ProviderIds[provider] = "42";
+
+        Assert.Null(Index([remote], local).Find(remote));
+    }
+
+    [Fact]
+    public void ConflictingSecondIdDisqualifiesOnlyThatCandidate()
+    {
+        var remote = Remote("Imdb", "tt1");
+        remote.ProviderIds["Tmdb"] = "42";
+        var other = Local("Imdb", "tt1");
+        other.ProviderIds["tmdb"] = "99";
+        var owned = Local("Imdb", "tt1");
+
+        Assert.Null(Index([remote], other).Find(remote));
+        Assert.Same(owned, Index([remote], other, owned).Find(remote));
+    }
+
+    [Fact]
+    public void OnlyLibraryVideosCountEvenWhenResolvingImports()
+    {
+        var remote = Remote("Imdb", "tt1");
+        var channel = Local("Imdb", "tt1");
+        channel.ChannelId = Guid.NewGuid();
+        var placeholder = Local("Imdb", "tt1");
+        placeholder.IsPlaceHolder = true;
+        var missing = Local("Imdb", "tt1");
+        missing.IsVirtualItem = true;
+        var series = new Series();
+        series.ProviderIds["Imdb"] = "tt1";
+        var index = new LocalOwnershipIndex(
+            [remote],
+            _ => [placeholder, missing, series],
+            ["/channel"],
+            _ => channel);
+
+        Assert.Null(index.Find(remote));
+    }
+
+    [Theory]
+    [InlineData("  the thing ", 1982, true)]
+    [InlineData("The Thing", 2011, false)]
+    [InlineData("The Thing", null, false)]
+    [InlineData("Thing", 1982, false)]
+    [InlineData("The Thing!", 1982, false)]
+    [InlineData(" ", 1982, false)]
+    public void MovieWithoutIdsNeedsExactTitleAndYear(string name, int? year, bool expected)
+    {
+        var remote = new ManifestItem { Kind = "Movie", Name = name, ProductionYear = year };
+        var movie = Local("Imdb", "tt0084787");
+        movie.Name = "The Thing";
+        movie.ProductionYear = 1982;
+
+        Assert.Equal(expected, Index([remote], movie).Find(remote) is not null);
+    }
+
+    [Fact]
+    public void MovieLookupChecksYearAfterProviderMissAndSkipsConflictingIds()
+    {
+        var remote = Remote("Imdb", "tt1");
+        remote.Kind = "Movie";
+        remote.Name = "Example";
+        remote.ProductionYear = 2000;
+        var other = Local("Imdb", "tt2");
+        other.Name = remote.Name;
+        other.ProductionYear = remote.ProductionYear;
+        var owned = new Movie { Name = remote.Name, ProductionYear = remote.ProductionYear };
+        var queries = new List<InternalItemsQuery>();
+        var index = new LocalOwnershipIndex(
+            [remote],
+            query =>
+            {
+                queries.Add(query);
+                return query.HasAnyProviderId?.Count > 0 ? [] : [other, owned];
+            },
+            [],
+            _ => null);
+
+        Assert.Equal(2, queries.Count);
+        Assert.Equal(2000, Assert.Single(queries[1].Years));
+        Assert.Same(owned, index.Find(remote));
+        Assert.Null(Index([remote], other).Find(remote));
+    }
+
+    [Theory]
+    [InlineData("  a show ", 0, 1, true)]
+    [InlineData("A Show", 1, 1, false)]
+    [InlineData("A Show", 0, 2, false)]
+    [InlineData("A Show", null, 1, false)]
+    [InlineData("A Show", 0, null, false)]
+    [InlineData("Another Show", 0, 1, false)]
+    public void EpisodeWithoutIdsNeedsExactSeriesSeasonAndNumber(string series, int? season, int? number, bool expected)
+    {
+        var remote = new ManifestItem { Kind = "Episode", SeriesName = series, ParentIndexNumber = season, IndexNumber = number };
+        var local = new Episode { SeriesName = "A Show", ParentIndexNumber = 0, IndexNumber = 1 };
+
+        Assert.Equal(expected, Index([remote], local).Find(remote) is not null);
+    }
+
+    [Fact]
+    public void ImportedEpisodeCanMatchByMetadataUnlessProviderIdsConflict()
+    {
+        var remote = RemoteEpisode(1, 3);
+        remote.SeriesName = "A Show";
+        var local = new Episode { SeriesName = "A Show", ParentIndexNumber = 1, IndexNumber = 3 };
+        var index = new LocalOwnershipIndex([remote], _ => [], ["/imported"], _ => local);
+        Assert.Same(local, index.Find(remote));
+
+        local.ProviderIds["Tmdb"] = "99";
+        Assert.Null(Index([remote], local).Find(remote));
+    }
+
+    private static LocalOwnershipIndex Index(ManifestItem[] remotes, params BaseItem[] locals)
+        => new(remotes, _ => locals, [], _ => null);
+
+    private static ManifestItem RemoteEpisode(int season, int number)
+    {
+        var remote = Remote("Tmdb", "42");
+        remote.Kind = "Episode";
+        remote.ParentIndexNumber = season;
+        remote.IndexNumber = number;
+        return remote;
     }
 
     private static ManifestItem Remote(string key, string value)

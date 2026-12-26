@@ -81,9 +81,15 @@ The full runbook, including the rest of the `UserPolicy` to apply, is in
 
 ## Using it
 
-- **Source quality** shows the original dimensions, video codec and video bitrate when
-  supplied by the peer. Newly indexed video descriptions and the playback source name
-  carry this information. Some clients hide the name when only one source is available.
+- **Source quality** appears beside each shared file in Jellyfin. A movie might read
+  `1920×804 · Example`. Details and the playback source show the codec and bitrate
+  when available. Audio lists its codec and sample rate. Files with missing metadata
+  show **Quality unknown**. Labels apply to existing entries and leave local titles alone.
+- **Hide items already in my library** is a per-peer option. Enable it
+  to remove local matches from Shared and keep seasons with missing episodes visible.
+  The plugin checks provider IDs first. If one side lacks IDs, it requires the same movie
+  title and year or the same series, season and episode number. Audio matches require
+  a MusicBrainz track ID.
 - **First play** starts after at most 256 KiB of new data for a sequential request.
   Seeking past the downloaded portion fetches the requested interval directly.
 - **Later plays** work offline once the entire file has been cached and verified.
@@ -163,8 +169,8 @@ Do not expect these, and read [design-decisions.md](docs/design-decisions.md) be
 - Cache encryption at rest (it fights range serving, and the key would live on the same box — use
   full-disk encryption)
 - Subtitle sidecars. Embedded subtitles only; mux subtitles into the container to share them.
-- Merging local and remote items. A peer can hide titles matched by provider ID or show
-  an ownership badge while keeping the entries separate.
+- Merging local and remote items. You can hide local matches or show an ownership
+  badge while keeping the entries separate.
 
 ## Building from source
 

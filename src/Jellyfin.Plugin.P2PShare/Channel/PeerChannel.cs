@@ -35,7 +35,7 @@ namespace Jellyfin.Plugin.P2PShare.Channel;
 /// "Alice's Library".
 /// </para>
 /// </remarks>
-public class PeerChannel : IChannel, IRequiresMediaInfoCallback
+public class PeerChannel : IChannel, IRequiresMediaInfoCallback, IDisposable
 {
     /// <summary>
     /// The virtual folder id representing "all peers" at the top level.
@@ -68,6 +68,10 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
     private readonly StreamTokenService _streamTokens;
     private readonly Cache.CacheStore _cacheStore;
     private readonly ILogger<PeerChannel> _logger;
+    private readonly Lock _versionLock = new();
+    private long _libraryRevision;
+    private string? _previousInputs;
+    private string _browseVersion = string.Empty;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="PeerChannel"/> class.
@@ -91,26 +95,72 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
         _streamTokens = streamTokens;
         _cacheStore = cacheStore;
         _logger = logger;
+        if (libraryManager is not null)
+        {
+            libraryManager.ItemAdded += OnLibraryChange;
+            libraryManager.ItemRemoved += OnLibraryChange;
+            libraryManager.ItemUpdated += OnLibraryChange;
+        }
     }
 
     /// <inheritdoc />
-    public string Name => "Shared";
+    public void Dispose()
+    {
+        if (_libraryManager is not null)
+        {
+            _libraryManager.ItemAdded -= OnLibraryChange;
+            _libraryManager.ItemRemoved -= OnLibraryChange;
+            _libraryManager.ItemUpdated -= OnLibraryChange;
+        }
+
+        GC.SuppressFinalize(this);
+    }
+
+    private void OnLibraryChange(object? sender, ItemChangeEventArgs args)
+    {
+        // Reconciliation of our own channel must not invalidate itself.
+        if (args.Item is (Video or MediaBrowser.Controller.Entities.Audio.Audio) && args.Item.ChannelId == Guid.Empty)
+        {
+            Interlocked.Increment(ref _libraryRevision);
+        }
+    }
+
+    /// <inheritdoc />
+    public string Name => ChannelName;
+
+    internal const string ChannelName = "Shared";
 
     /// <inheritdoc />
     public string Description => "Media shared with you by other Jellyfin instances.";
 
     /// <inheritdoc />
-    // Bumping this string invalidates Jellyfin's cached copy of channel items, which is how a
-    // freshly pulled manifest becomes visible without a restart.
-    //
-    // Derived from the database, not from the configuration object. The etag kept on
-    // PeerConfig was assigned in memory and never persisted, and Jellyfin replaces the
-    // configuration instance on every save (BasePluginOfT.cs:163-172), so it was routinely
-    // empty — collapsing this to a constant. ChannelManager hashes DataVersion into its on-disk
-    // channel cache filename, so a constant value means the item list is served from cache
-    // forever and a newly synced manifest is never shown.
-    // Older cache files can describe a partial folder even after an interrupted refresh.
-    public string DataVersion => "nested-seasons-v4-" + _manifestCache.GetCatalogueVersion();
+    public string DataVersion => BrowseVersion(
+        Plugin.Instance?.Configuration.Peers ?? [], Interlocked.Read(ref _libraryRevision), _manifestCache.GetCatalogueVersion());
+
+    // ChannelManager treats a cached folder as proof that the database already holds its
+    // contents. Hiding, showing and hiding again within three hours must therefore use
+    // three different versions, even though the first and last inputs are identical.
+    internal string BrowseVersion(IEnumerable<PeerConfig> peers, long libraryRevision, string catalogue)
+    {
+        var enabled = peers.Where(p => p.Enabled).ToArray();
+        var inputs = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            Catalogue = catalogue,
+            Local = enabled.Any(p => p.HideOwnedItems || p.ShowDuplicateBadge) ? libraryRevision : 0,
+            Peers = enabled.Select(p => new { Id = p.ResolvePeerId(), p.Name, p.HideOwnedItems, p.ShowDuplicateBadge })
+        });
+
+        lock (_versionLock)
+        {
+            if (!string.Equals(inputs, _previousInputs, StringComparison.Ordinal))
+            {
+                _previousInputs = inputs;
+                _browseVersion = Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture);
+            }
+
+            return _browseVersion;
+        }
+    }
 
     /// <inheritdoc />
     public string HomePageUrl => string.Empty;
@@ -211,13 +261,21 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
         PluginConfiguration configuration,
         InternalChannelItemQuery query)
     {
-        var seasons = BuildSeasonFolders(seriesName, EpisodesForSeries(configuration, seriesName).Select(e => e.Entry));
+        var episodes = EpisodesForSeries(configuration, seriesName);
+        var check = episodes.Where(e => e.Peer.HideOwnedItems).Select(e => e.Entry.Item).ToList();
+        var ownership = check.Count > 0 ? BuildOwnershipIndex(check, LoadImportedPaths(configuration)) : null;
+        var seasons = BuildSeasonFolders(seriesName, VisibleEpisodes(episodes, ownership));
         return new ChannelItemResult
         {
             Items = ApplyPaging(seasons, query),
             TotalRecordCount = seasons.Count
         };
     }
+
+    internal static IEnumerable<StoredManifestItem> VisibleEpisodes(
+        IEnumerable<(StoredManifestItem Entry, PeerConfig Peer)> episodes,
+        LocalOwnershipIndex? ownership)
+        => episodes.Where(e => !e.Peer.HideOwnedItems || ownership?.Find(e.Entry.Item) is null).Select(e => e.Entry);
 
     internal List<ChannelItemInfo> BuildSeasonFolders(string seriesName, IEnumerable<StoredManifestItem> episodes)
     {
@@ -569,14 +627,10 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
 
         if (showBadge && localMatch is not null)
         {
-            overview = string.Concat("You may already own this. ", overview);
+            overview = string.Concat(SourceQuality.OwnershipNotice, overview);
         }
 
-        var sourceQuality = BuildSourceQuality(item);
-        if (sourceQuality is not null)
-        {
-            overview = string.Concat(sourceQuality, "\n\n", overview);
-        }
+        overview = string.Concat(SourceQuality.From(item).Details, "\n\n", overview);
 
         return new ChannelItemInfo
         {
@@ -596,7 +650,7 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
             Id = BuildMetadataAwareId(entry.CacheKey, item, primaryImageUrl),
             Name = item.Name,
             Type = ChannelItemType.Media,
-            MediaType = string.Equals(item.Kind, "Audio", StringComparison.Ordinal)
+            MediaType = item.IsAudio
                 ? ChannelMediaType.Audio
                 : ChannelMediaType.Video,
             ContentType = item.Kind switch
@@ -629,55 +683,6 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
             // file path and no image is stored at all.
             ImageUrl = primaryImageUrl
         };
-    }
-
-    private static string? BuildSourceQuality(ManifestItem item)
-    {
-        if (string.Equals(item.Kind, "Audio", StringComparison.Ordinal))
-        {
-            return null;
-        }
-
-        var videos = item.MediaStreams.Where(s => string.Equals(s.Type, "Video", StringComparison.Ordinal));
-        var video = videos.FirstOrDefault(s => s.IsDefault) ?? videos.FirstOrDefault();
-        if (video is null)
-        {
-            return null;
-        }
-
-        var parts = new List<string>();
-        if (video.Width is > 0 && video.Height is > 0)
-        {
-            parts.Add(string.Create(CultureInfo.InvariantCulture, $"{video.Width} × {video.Height}"));
-        }
-
-        var codec = video.Codec?.ToLowerInvariant() switch
-        {
-            "h264" => "H.264",
-            "hevc" or "h265" => "H.265",
-            "av1" => "AV1",
-            "vp9" => "VP9",
-            "vp8" => "VP8",
-            "mpeg2video" => "MPEG-2",
-            "mpeg4" => "MPEG-4",
-            _ => null
-        };
-        if (codec is not null)
-        {
-            parts.Add(codec);
-        }
-
-        if (video.BitRate is > 0)
-        {
-            var rate = video.BitRate.Value;
-            parts.Add(rate >= 1_000_000
-                ? string.Create(CultureInfo.InvariantCulture, $"{rate / 1_000_000d:0.##} Mbps")
-                : rate >= 1_000
-                    ? string.Create(CultureInfo.InvariantCulture, $"{rate / 1_000d:0.##} kbps")
-                    : string.Create(CultureInfo.InvariantCulture, $"{rate} bps"));
-        }
-
-        return parts.Count == 0 ? null : "Source  " + string.Join("  ·  ", parts);
     }
 
     /// <summary>
@@ -734,7 +739,7 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
     /// Cache keys are 64 hex characters and the suffix is "-" plus 16 hex characters, so the
     /// boundary is unambiguous. An id without a suffix is returned unchanged.
     /// </remarks>
-    private static string StripMetadataSuffix(string id)
+    internal static string StripMetadataSuffix(string id)
     {
         if (string.IsNullOrEmpty(id))
         {
@@ -1005,7 +1010,7 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
             // "Guid should contain 32 digits with 4 dashes" and playback dies with a fatal
             // player error — observed in testing on the HLS/transcode path.
             Id = Cache.MediaSourceIdentity.ToMediaSourceId(stored.CacheKey).ToString("N", CultureInfo.InvariantCulture),
-            Name = BuildSourceQuality(item) ?? item.Name,
+            Name = SourceQuality.From(item).Details,
             Container = item.Container,
 
             // Protocol.Http selects Jellyfin's proxy path. Protocol.File would hit

@@ -55,6 +55,19 @@ public class ManifestCacheTests : IDisposable
     }
 
     [Fact]
+    public async Task QualityLookupReturnsOnlyRequestedKeysWithTheirOwningPeers()
+    {
+        await Store("alice", ("first", "First", Sig('a')), ("second", "Second", Sig('b')));
+        await Store("bob", ("first", "First", Sig('a')));
+        var matches = _cache.GetItemsByKeys([Sig('a'), Sig('c')], ["alice", "bob"]);
+        Assert.Equal(new[] { "alice", "bob" }, matches.Select(x => x.PeerServerId));
+        Assert.All(matches, row => Assert.Equal(Sig('a'), row.CacheKey));
+        Assert.Equal("bob", Assert.Single(_cache.GetItemsByKeys([Sig('a')], ["bob"])).PeerServerId);
+        Assert.Empty(_cache.GetItemsByKeys([], ["bob"]));
+        Assert.Empty(_cache.GetItemsByKeys([Sig('a')], []));
+    }
+
+    [Fact]
     public void ManifestRevalidationMatchesOnlyAnUnchangedLibraryGrant()
     {
         var document = new ManifestDocument { Items = new() { Item(WellFormedItemId, "A", Sig('a')) } };

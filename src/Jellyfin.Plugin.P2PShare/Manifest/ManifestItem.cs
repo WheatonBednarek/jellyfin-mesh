@@ -63,9 +63,16 @@ public class ManifestItem
     public System.Collections.Generic.Dictionary<string, string> ProviderIds { get; set; } = new();
 
     /// <summary>
-    /// Gets or sets the item kind: <c>Movie</c>, <c>Episode</c>, or <c>Video</c>.
+    /// Gets or sets the item kind: <c>Movie</c>, <c>Episode</c>, <c>Audio</c>, or <c>Video</c>.
     /// </summary>
     public string Kind { get; set; } = "Video";
+
+    // Older senders classified audio files as generic Video. Only treat those as audio
+    // when the stream list contains sound and no video track.
+    internal bool IsAudio => string.Equals(Kind, "Audio", StringComparison.OrdinalIgnoreCase)
+        || (string.Equals(Kind, "Video", StringComparison.OrdinalIgnoreCase)
+            && MediaStreams.Exists(s => s.Type == "Audio")
+            && !MediaStreams.Exists(s => s.Type == "Video"));
 
     /// <summary>
     /// Gets or sets the series name for episodes.
