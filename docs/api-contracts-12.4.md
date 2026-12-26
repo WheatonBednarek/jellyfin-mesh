@@ -68,6 +68,18 @@ Live-stream variant (`IsLiveStream = true`) is unusable here: `ProgressiveFileSt
 range-incapable (`CanSeek => false` :55, `Length` throws :61, `Seek` throws :129) and sends no
 `Content-Length`.
 
+## Shared catalogue refresh
+
+After peer authentication and library filtering, the manifest uses a weak HTTP ETag
+over the serialized items. Repeating the request with a matching `If-None-Match` returns
+304. A new generation timestamp alone does not change the validator. A changed stream,
+credit, artwork tag or item does. Receivers also skip unchanged database writes when
+an older server always returns 200.
+
+The channel identity excludes expiring poster tokens. Season folders belong to their
+series only. Reusing the same season ID at the root and inside its series can cause
+Jellyfin to move it between parents during refresh.
+
 ## Auth
 
 - `[Authorize]` (`Microsoft.AspNetCore.Authorization`) → authenticated via `options.DefaultPolicy`

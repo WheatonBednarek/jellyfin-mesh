@@ -110,7 +110,7 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
     // channel cache filename, so a constant value means the item list is served from cache
     // forever and a newly synced manifest is never shown.
     // Older cache files can describe a partial folder even after an interrupted refresh.
-    public string DataVersion => "stable-artwork-v3-" + _manifestCache.GetCatalogueVersion();
+    public string DataVersion => "nested-seasons-v4-" + _manifestCache.GetCatalogueVersion();
 
     /// <inheritdoc />
     public string HomePageUrl => string.Empty;
@@ -211,10 +211,18 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
         PluginConfiguration configuration,
         InternalChannelItemQuery query)
     {
-        var episodes = EpisodesForSeries(configuration, seriesName);
+        var seasons = BuildSeasonFolders(seriesName, EpisodesForSeries(configuration, seriesName).Select(e => e.Entry));
+        return new ChannelItemResult
+        {
+            Items = ApplyPaging(seasons, query),
+            TotalRecordCount = seasons.Count
+        };
+    }
 
-        var seasons = episodes
-            .GroupBy(e => e.Entry.Item.ParentIndexNumber ?? 0)
+    internal List<ChannelItemInfo> BuildSeasonFolders(string seriesName, IEnumerable<StoredManifestItem> episodes)
+    {
+        return episodes
+            .GroupBy(e => e.Item.ParentIndexNumber ?? 0)
             .OrderBy(g => g.Key)
             .Select(g => new ChannelItemInfo
             {
@@ -226,7 +234,7 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
                 IndexNumber = g.Key,
 
                 // Season artwork, so the drill-down renders the same poster the folder listing does.
-                ImageUrl = g.Select(e => BuildParentImageUrl(e.Entry, ImageKind.Season))
+                ImageUrl = g.Select(e => BuildParentImageUrl(e, ImageKind.Season))
                     .FirstOrDefault(url => url is not null),
 
                 Overview = g.Count() == 1
@@ -234,12 +242,6 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
                     : string.Create(CultureInfo.InvariantCulture, $"{g.Count()} episodes")
             })
             .ToList();
-
-        return new ChannelItemResult
-        {
-            Items = ApplyPaging(seasons, query),
-            TotalRecordCount = seasons.Count
-        };
     }
 
     /// <summary>
@@ -270,17 +272,22 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
         }
 
         var seriesName = payload[..separator];
-        var episodes = EpisodesForSeries(configuration, seriesName)
-            .Where(e => (e.Entry.Item.ParentIndexNumber ?? 0) == seasonNumber)
+        var episodes = EpisodesForSeries(configuration, seriesName, seasonNumber)
             .OrderBy(e => e.Entry.Item.IndexNumber ?? 0)
             .ToList();
 
-        var importedPaths = LoadImportedPaths(configuration);
+        var ownershipItems = episodes
+            .Where(e => e.Peer.HideOwnedItems || e.Peer.ShowDuplicateBadge)
+            .Select(e => e.Entry.Item)
+            .ToList();
+        var ownership = ownershipItems.Count > 0
+            ? BuildOwnershipIndex(ownershipItems, LoadImportedPaths(configuration))
+            : null;
 
         var items = new List<ChannelItemInfo>();
         foreach (var (entry, peer) in episodes)
         {
-            var localMatch = FindLocalMatch(entry.Item, importedPaths);
+            var localMatch = peer.HideOwnedItems || peer.ShowDuplicateBadge ? ownership?.Find(entry.Item) : null;
 
             // The hide/badge decision is per peer, and a series can span peers, so it is applied
             // from the entry's OWN owner rather than globally.
@@ -304,16 +311,18 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
     /// </summary>
     /// <param name="configuration">Plugin configuration.</param>
     /// <param name="seriesName">The series name to match.</param>
+    /// <param name="seasonNumber">Optional season to restrict the lookup to.</param>
     /// <returns>The matching entries and their peer configuration.</returns>
     private List<(StoredManifestItem Entry, PeerConfig Peer)> EpisodesForSeries(
         PluginConfiguration configuration,
-        string seriesName)
+        string seriesName,
+        int? seasonNumber = null)
     {
         var results = new List<(StoredManifestItem Entry, PeerConfig Peer)>();
 
         foreach (var peer in configuration.Peers.Where(p => p.Enabled))
         {
-            foreach (var entry in _manifestCache.GetItemsForPeer(peer.ResolvePeerId()))
+            foreach (var entry in _manifestCache.GetSeriesItems(peer.ResolvePeerId(), seriesName, seasonNumber))
             {
                 if (IsEpisode(entry.Item)
                     && string.Equals(SeriesNameOf(entry.Item), seriesName, StringComparison.Ordinal))
@@ -372,7 +381,7 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
         foreach (var peer in configuration.Peers.Where(p => p.Enabled))
         {
             var peerId = peer.ResolvePeerId();
-            var count = _manifestCache.GetItemsForPeer(peerId).Count;
+            var count = _manifestCache.GetPeerSummary(peerId).ItemCount;
 
             items.Add(new ChannelItemInfo
             {
@@ -409,64 +418,55 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
 
         var items = new List<ChannelItemInfo>();
 
-        // Films this plugin already fetched and published into a library. Loaded once per listing
-        // rather than per item, and only when a check needs it.
-        HashSet<string>? importedPaths = null;
-        if (showBadge || hideOwned)
+        // A grouped episode needs no badge in this view. Only include it in ownership
+        // checks if hiding could remove it before the series folders are built.
+        var ownershipItems = stored
+            .Where(entry => hideOwned || (showBadge && !(IsEpisode(entry.Item) && SeriesNameOf(entry.Item) is not null)))
+            .Select(entry => entry.Item)
+            .ToList();
+        var ownership = ownershipItems.Count > 0
+            ? BuildOwnershipIndex(ownershipItems, LoadImportedPaths(configuration))
+            : null;
+
+        // Episodes are grouped into series and seasons; films are listed directly.
+        //
+        // A flat list puts every episode of every series side by side, which is unusable for a
+        // show with a dozen seasons. Jellyfin has first-class folder types for this, and
+        // ChannelManager maps them onto real Series and Season entities
+        // (ChannelManager.cs:993-994), so the client gets genuine season navigation, correct
+        // numbering and next-episode behaviour rather than a wall of episode names.
+        var episodesBySeries = new Dictionary<string, List<StoredManifestItem>>(StringComparer.Ordinal);
+
+        foreach (var entry in stored)
         {
-            try
+            var localMatch = ownership?.Find(entry.Item);
+
+            // An item this plugin already imported counts as OWNED, exactly like media the user
+            // had before pairing. The local copy is a complete, verified, hardlink-free file in
+            // the library, so it plays whether or not the peer is ever reachable again — which is
+            // the whole point of importing. Leaving it in the channel as well would show the same
+            // film twice and invite a second download of bytes already on disk.
+            if (hideOwned && localMatch is not null)
             {
-                importedPaths = new HashSet<string>(
-                    _cacheStore.ListImportedPaths(),
-                    OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+                continue;
             }
-            catch (Microsoft.Data.Sqlite.SqliteException ex)
+
+            if (IsEpisode(entry.Item) && SeriesNameOf(entry.Item) is { } seriesName)
             {
-                // Fall back to treating nothing as imported. The worst case is a listing that
-                // shows an item the user already has locally, which beats failing the channel.
-                _logger.LogWarning(ex, "Could not list imported paths; already-imported items may still be listed");
+                if (!episodesBySeries.TryGetValue(seriesName, out var bucket))
+                {
+                    bucket = new List<StoredManifestItem>();
+                    episodesBySeries[seriesName] = bucket;
+                }
+
+                bucket.Add(entry);
+                continue;
             }
+
+            items.Add(ToChannelItem(entry, localMatch, showBadge));
         }
 
-          // Episodes are grouped into series and seasons; films are listed directly.
-          //
-          // A flat list puts every episode of every series side by side, which is unusable for a
-          // show with a dozen seasons. Jellyfin has first-class folder types for this, and
-          // ChannelManager maps them onto real Series and Season entities
-          // (ChannelManager.cs:993-994), so the client gets genuine season navigation, correct
-          // numbering and next-episode behaviour rather than a wall of episode names.
-          var episodesBySeries = new Dictionary<string, List<StoredManifestItem>>(StringComparer.Ordinal);
-
-          foreach (var entry in stored)
-          {
-              var localMatch = FindLocalMatch(entry.Item, importedPaths);
-
-              // An item this plugin already imported counts as OWNED, exactly like media the user
-              // had before pairing. The local copy is a complete, verified, hardlink-free file in
-              // the library, so it plays whether or not the peer is ever reachable again — which is
-              // the whole point of importing. Leaving it in the channel as well would show the same
-              // film twice and invite a second download of bytes already on disk.
-              if (hideOwned && localMatch is not null)
-              {
-                  continue;
-              }
-
-              if (IsEpisode(entry.Item) && SeriesNameOf(entry.Item) is { } seriesName)
-              {
-                  if (!episodesBySeries.TryGetValue(seriesName, out var bucket))
-                  {
-                      bucket = new List<StoredManifestItem>();
-                      episodesBySeries[seriesName] = bucket;
-                  }
-
-                  bucket.Add(entry);
-                  continue;
-              }
-
-              items.Add(ToChannelItem(entry, localMatch, showBadge));
-          }
-
-          items.AddRange(BuildSeriesFolders(episodesBySeries));
+        items.AddRange(BuildSeriesFolders(episodesBySeries));
 
         if (supportsFolderType && items.Count == 0)
         {
@@ -501,10 +501,10 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
         => string.IsNullOrWhiteSpace(item.SeriesName) ? null : item.SeriesName.Trim();
 
     /// <summary>
-    /// Builds one folder per series, each containing one folder per season.
+    /// Lists series at the root. Only the series drill-down owns the season folders.
     /// </summary>
     /// <param name="episodesBySeries">Episodes grouped by series name.</param>
-    /// <returns>Folder items, ordered by series then season.</returns>
+    /// <returns>Series folders ordered by name.</returns>
     /// <remarks>
     /// Only seasons and episodes the peer actually advertises appear. A series missing some
     /// episodes simply shows the ones it has; nothing is padded with placeholders, so the list
@@ -515,11 +515,6 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
     {
         foreach (var (seriesName, episodes) in episodesBySeries.OrderBy(p => p.Key, StringComparer.OrdinalIgnoreCase))
         {
-            var seasons = episodes
-                .GroupBy(e => e.Item.ParentIndexNumber ?? 0)
-                .OrderBy(g => g.Key)
-                .ToList();
-
             var episodeCount = episodes.Count;
 
             yield return new ChannelItemInfo
@@ -539,50 +534,23 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
                     ? "1 episode"
                     : string.Create(CultureInfo.InvariantCulture, $"{episodeCount} episodes"),
 
-                  // Surfaced so the client can label the folder without inspecting its children.
-                  ProductionYear = episodes
-                      .Where(e => e.Item.ProductionYear.HasValue)
-                      .Select(e => e.Item.ProductionYear)
-                      .OrderBy(y => y)
-                      .FirstOrDefault(),
+                // Surfaced so the client can label the folder without inspecting its children.
+                ProductionYear = episodes
+                    .Where(e => e.Item.ProductionYear.HasValue)
+                    .Select(e => e.Item.ProductionYear)
+                    .OrderBy(y => y)
+                    .FirstOrDefault(),
 
-                  // The peer's own series poster, proxied locally.
-                  //
-                  // An episode normally carries no artwork of its own: Jellyfin keeps a show's
-                  // poster on the Series entity, so the URL is built from whichever episode in the
-                  // group advertises a series id and tag. They all describe the same show, so the
-                  // first non-null wins.
-                  ImageUrl = episodes
-                      .Select(e => BuildParentImageUrl(e, ImageKind.Series))
-                      .FirstOrDefault(url => url is not null)
-              };
-
-            foreach (var season in seasons)
-            {
-                var ordered = season.OrderBy(e => e.Item.IndexNumber ?? 0).ToList();
-
-                yield return new ChannelItemInfo
-                {
-                    Id = string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"{SeasonFolderPrefix}{seriesName}:{season.Key}"),
-                    Name = string.Create(CultureInfo.InvariantCulture, $"Season {season.Key}"),
-                      Type = ChannelItemType.Folder,
-                      FolderType = ChannelFolderType.Season,
-                      MediaType = ChannelMediaType.Video,
-                      IndexNumber = season.Key,
-
-                      // The peer's own season poster, proxied locally. Same reasoning as the series
-                      // folder: a season entity holds the artwork, not the episode.
-                      ImageUrl = ordered
-                          .Select(e => BuildParentImageUrl(e, ImageKind.Season))
-                          .FirstOrDefault(url => url is not null),
-
-                      Overview = ordered.Count == 1
-                          ? "1 episode"
-                          : string.Create(CultureInfo.InvariantCulture, $"{ordered.Count} episodes")
-                };
-            }
+                // The peer's own series poster, proxied locally.
+                //
+                // An episode normally carries no artwork of its own: Jellyfin keeps a show's
+                // poster on the Series entity, so the URL is built from whichever episode in the
+                // group advertises a series id and tag. They all describe the same show, so the
+                // first non-null wins.
+                ImageUrl = episodes
+                    .Select(e => BuildParentImageUrl(e, ImageKind.Series))
+                    .FirstOrDefault(url => url is not null)
+            };
         }
     }
 
@@ -602,6 +570,12 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
         if (showBadge && localMatch is not null)
         {
             overview = string.Concat("You may already own this. ", overview);
+        }
+
+        var sourceQuality = BuildSourceQuality(item);
+        if (sourceQuality is not null)
+        {
+            overview = string.Concat(sourceQuality, "\n\n", overview);
         }
 
         return new ChannelItemInfo
@@ -655,6 +629,55 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
             // file path and no image is stored at all.
             ImageUrl = primaryImageUrl
         };
+    }
+
+    private static string? BuildSourceQuality(ManifestItem item)
+    {
+        if (string.Equals(item.Kind, "Audio", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        var videos = item.MediaStreams.Where(s => string.Equals(s.Type, "Video", StringComparison.Ordinal));
+        var video = videos.FirstOrDefault(s => s.IsDefault) ?? videos.FirstOrDefault();
+        if (video is null)
+        {
+            return null;
+        }
+
+        var parts = new List<string>();
+        if (video.Width is > 0 && video.Height is > 0)
+        {
+            parts.Add(string.Create(CultureInfo.InvariantCulture, $"{video.Width} × {video.Height}"));
+        }
+
+        var codec = video.Codec?.ToLowerInvariant() switch
+        {
+            "h264" => "H.264",
+            "hevc" or "h265" => "H.265",
+            "av1" => "AV1",
+            "vp9" => "VP9",
+            "vp8" => "VP8",
+            "mpeg2video" => "MPEG-2",
+            "mpeg4" => "MPEG-4",
+            _ => null
+        };
+        if (codec is not null)
+        {
+            parts.Add(codec);
+        }
+
+        if (video.BitRate is > 0)
+        {
+            var rate = video.BitRate.Value;
+            parts.Add(rate >= 1_000_000
+                ? string.Create(CultureInfo.InvariantCulture, $"{rate / 1_000_000d:0.##} Mbps")
+                : rate >= 1_000
+                    ? string.Create(CultureInfo.InvariantCulture, $"{rate / 1_000d:0.##} kbps")
+                    : string.Create(CultureInfo.InvariantCulture, $"{rate} bps"));
+        }
+
+        return parts.Count == 0 ? null : "Source  " + string.Join("  ·  ", parts);
     }
 
     /// <summary>
@@ -879,11 +902,6 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
     }
 
     /// <summary>
-    /// Looks for a local item with the same provider ids, for the "you may already own this" badge.
-    /// </summary>
-    /// <param name="item">The remote item.</param>
-    /// <returns>A matching local item, or null.</returns>
-    /// <summary>
     /// Provider ids that identify a SINGLE title and are therefore safe to match on.
     /// </summary>
     /// <remarks>
@@ -921,167 +939,38 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
     internal static bool IsSingleTitleProviderId(string key)
         => !string.IsNullOrWhiteSpace(key) && SingleTitleProviderIds.Contains(key);
 
-    /// <summary>
-    /// Looks for a local item that satisfies this remote item — pre-existing or previously imported.
-    /// </summary>
-    /// <param name="item">The remote item to match.</param>
-    /// <param name="importedPaths">Paths the plugin published into a library, or null.</param>
-    /// <returns>A local item that means the user already has these bytes, or null.</returns>
-    /// <remarks>
-    /// <para>
-    /// Two things count as owned. Media the user had before pairing, identified by a shared
-    /// provider id, and anything this plugin already imported — an imported film is a complete,
-    /// verified file in the library that plays with the peer offline, so re-offering it in the
-    /// channel would duplicate the listing and invite a needless second download.
-    /// </para>
-    /// <para>
-    /// An imported copy is matched by PATH rather than by provider id. The path is recorded when
-    /// the file is published and does not depend on Jellyfin having run a metadata refresh, so
-    /// the import is recognised immediately — whereas an id-based match only succeeds once the
-    /// metadata provider has stamped the new file, leaving a window where the item looks unowned.
-    /// </para>
-    /// <para>
-    /// Channel items are still excluded. They belong to the remote catalogue rather than the
-    /// user's library, and matching the channel against itself would hide everything.
-    /// </para>
-    /// </remarks>
+    // Kept as a small single-item adapter for callers that already have the import set.
     private BaseItem? FindLocalMatch(ManifestItem item, HashSet<string>? importedPaths)
-    {
-        if (item.ProviderIds.Count == 0)
-        {
-            return FindImportedMatch(item, importedPaths);
-        }
+        => BuildOwnershipIndex(new[] { item }, importedPaths).Find(item);
 
-        try
-        {
-            foreach (var (key, value) in item.ProviderIds)
+    private LocalOwnershipIndex BuildOwnershipIndex(IEnumerable<ManifestItem> items, HashSet<string>? importedPaths)
+        => new(
+            items,
+            query =>
             {
-                if (string.IsNullOrWhiteSpace(value))
+                try
                 {
-                    continue;
+                    return _libraryManager.GetItemList(query);
                 }
-
-                // Only compare ids that name a single title. A collection id is shared by every
-                // film in a franchise, so matching on it makes unrelated titles look like
-                // duplicates — and a false duplicate is hidden, not merely mislabelled.
-                if (!IsSingleTitleProviderId(key))
+                catch (Exception ex)
                 {
-                    continue;
+                    _logger.LogDebug(ex, "Duplicate lookup failed");
+                    return Array.Empty<BaseItem>();
                 }
-
-                var matches = _libraryManager.GetItemList(new InternalItemsQuery
+            },
+            importedPaths ?? Enumerable.Empty<string>(),
+            path =>
+            {
+                try
                 {
-                    HasAnyProviderId = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [key] = value },
-                    Recursive = true,
-                    Limit = 8
-                });
-
-                foreach (var candidate in matches)
-                {
-                    if (candidate is null)
-                    {
-                        continue;
-                    }
-
-                    // Skip channel items, which belong to the remote catalogue rather than the
-                    // user's own library.
-                    if (candidate.ChannelId != Guid.Empty)
-                    {
-                        continue;
-                    }
-
-                    return candidate;
+                    return _libraryManager.FindByPath(path, isFolder: false);
                 }
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "Duplicate lookup failed for {Name}", item.Name);
-        }
-
-        // No pre-existing copy by id. Fall back to the import record, which recognises a file this
-        // plugin fetched even before Jellyfin has refreshed its metadata.
-        return FindImportedMatch(item, importedPaths);
-    }
-
-    /// <summary>
-    /// Recognises a library file the plugin imported for this remote item.
-    /// </summary>
-    /// <param name="item">The remote item.</param>
-    /// <param name="importedPaths">Paths the plugin published, or null when not looked up.</param>
-    /// <returns>The library item at that path, or null.</returns>
-    /// <remarks>
-    /// Resolved through the library manager so the returned object is a real library item, which
-    /// keeps the duplicate-badge path working for imported films as well as pre-owned ones.
-    /// </remarks>
-    private BaseItem? FindImportedMatch(ManifestItem item, HashSet<string>? importedPaths)
-    {
-        if (importedPaths is null || importedPaths.Count == 0)
-        {
-            return null;
-        }
-
-        foreach (var path in importedPaths)
-        {
-            BaseItem? libraryItem;
-            try
-            {
-                libraryItem = _libraryManager.FindByPath(path, isFolder: false);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogDebug(ex, "Could not resolve the imported file for {Name}", item.Name);
-                continue;
-            }
-
-            if (libraryItem is null)
-            {
-                continue;
-            }
-
-            // The import record is keyed by cache key, not by remote item, so confirm this really
-            // is the same film before treating it as owned. Provider ids are the only stable link
-            // between a catalogue entry and the file that was fetched for it.
-            if (SharesProviderId(item, libraryItem))
-            {
-                return libraryItem;
-            }
-        }
-
-        return null;
-    }
-
-    /// <summary>
-    /// Determines whether two items refer to the same title.
-    /// </summary>
-    /// <param name="remote">The catalogue entry.</param>
-    /// <param name="local">The library item.</param>
-    /// <returns>True when they share at least one provider id.</returns>
-    private static bool SharesProviderId(ManifestItem remote, BaseItem local)
-    {
-        foreach (var (key, value) in remote.ProviderIds)
-        {
-            if (string.IsNullOrWhiteSpace(value))
-            {
-                continue;
-            }
-
-            // Same rule as the library search: a collection id is shared by a whole franchise, so
-            // comparing it would tie an imported film to every other film in its series.
-            if (!IsSingleTitleProviderId(key))
-            {
-                continue;
-            }
-
-            if (local.ProviderIds.TryGetValue(key, out var localValue)
-                && string.Equals(localValue, value, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Could not resolve imported file {Path}", path);
+                    return null;
+                }
+            });
 
     /// <inheritdoc />
     /// <remarks>
@@ -1116,7 +1005,7 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
             // "Guid should contain 32 digits with 4 dashes" and playback dies with a fatal
             // player error — observed in testing on the HLS/transcode path.
             Id = Cache.MediaSourceIdentity.ToMediaSourceId(stored.CacheKey).ToString("N", CultureInfo.InvariantCulture),
-            Name = item.Name,
+            Name = BuildSourceQuality(item) ?? item.Name,
             Container = item.Container,
 
             // Protocol.Http selects Jellyfin's proxy path. Protocol.File would hit
@@ -1174,6 +1063,14 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
             Index = stream.Index,
             Type = type,
             Codec = stream.Codec,
+            Profile = stream.Profile,
+            Level = stream.Level,
+            AverageFrameRate = stream.AverageFrameRate,
+            RealFrameRate = stream.RealFrameRate,
+            BitDepth = stream.BitDepth,
+            PixelFormat = stream.PixelFormat,
+            IsInterlaced = stream.IsInterlaced ?? false,
+            ChannelLayout = stream.ChannelLayout,
             Language = stream.Language,
             IsDefault = stream.IsDefault,
             Width = stream.Width,
@@ -1185,26 +1082,22 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
             SupportsExternalStream = false
         };
 
-        // Subtitles must be advertised WITHOUT a text codec.
-        //
-        // Jellyfin decides to burn a subtitle in by extracting it to a local .srt, and it decides
-        // whether extraction is possible from the CODEC (MediaStream.IsTextSubtitleStream is
-        // derived from IsTextFormat(Codec)). Extraction reads the media through the server's own
-        // subtitle pipeline, which knows nothing about this plugin's HTTP stream — the source is
-        // Protocol.Http with no attached MediaAttachment, so the .srt is never written. ffmpeg is
-        // then handed a filter graph naming a file that does not exist and dies before decoding a
-        // single frame:
-        //
-        //   [Parsed_subtitles_1] Unable to open "/config/data/subtitles/76/.../2.srt"
-        //   [AVFilterGraph] Error initializing filters
-        //   FFmpeg exited with code 254
-        //
-        // The user-visible symptom is "playback failed" on any title carrying a subtitle track,
-        // which is nearly all of them. Clearing the codec makes IsTextSubtitleStream false, so the
-        // track is still listed but is never selected for extraction or burn-in.
+        // A text codec makes Jellyfin try to extract a local subtitle file from
+        // this HTTP source. That filter fails when the file does not exist. Bitmap
+        // formats need no text extraction. Keep their real codec so compatible
+        // players can select them without forcing a server-side burn-in.
         if (type == MediaStreamType.Subtitle)
         {
-            mediaStream.Codec = null;
+            mediaStream.Codec = stream.Codec?.ToLowerInvariant() switch
+            {
+                "dvd_subtitle" => "dvdsub",
+                "hdmv_pgs_subtitle" => "pgssub",
+                _ => stream.Codec
+            };
+            if (mediaStream.IsTextSubtitleStream)
+            {
+                mediaStream.Codec = null;
+            }
         }
 
         return mediaStream;
