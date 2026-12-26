@@ -26,14 +26,14 @@ public class ChannelItemIdTests
 {
     private const string Key = "ccb8eca294f69b7e4ba5243236e9b95803d88c735363d2925017c00de92d19ce";
 
-    private static string BuildId(string cacheKey, ManifestItem item)
+    private static string BuildId(string cacheKey, ManifestItem item, string? imageUrl = null)
     {
         var method = typeof(PeerChannel).GetMethod(
             "BuildMetadataAwareId",
             BindingFlags.NonPublic | BindingFlags.Static);
 
         Assert.NotNull(method);
-        return (string)method!.Invoke(null, new object?[] { cacheKey, item, null })!;
+        return (string)method!.Invoke(null, new object?[] { cacheKey, item, imageUrl })!;
     }
 
     private static ManifestItem SampleItem() => new()
@@ -54,6 +54,17 @@ public class ChannelItemIdTests
         var second = BuildId(Key, SampleItem());
 
         Assert.Equal(first, second);
+    }
+
+    [Fact]
+    public void RenewingArtworkAccessPreservesTheExistingChannelItem()
+    {
+        const string image = "https://example.invalid/P2PShare/Image/peer/42?type=Primary&tag=abc";
+        var first = BuildId(Key, SampleItem(), image + "&streamToken=first");
+        var renewed = BuildId(Key, SampleItem(), image + "&streamToken=renewed");
+        Assert.Equal(first, renewed);
+        Assert.NotEqual(first, BuildId(Key, SampleItem(), image.Replace("tag=abc", "tag=xyz") + "&streamToken=first"));
+        Assert.NotEqual(first, BuildId(Key, SampleItem(), null));
     }
 
     [Fact]
