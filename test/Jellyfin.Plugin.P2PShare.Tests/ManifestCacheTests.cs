@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
+using Jellyfin.Plugin.P2PShare.Api;
 using Jellyfin.Plugin.P2PShare.Manifest;
+using Microsoft.AspNetCore.Http;
 using Jellyfin.Plugin.P2PShare.Storage;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -50,6 +52,42 @@ public class ManifestCacheTests : IDisposable
         {
             // Best effort.
         }
+    }
+
+    [Fact]
+    public void ManifestRevalidationMatchesOnlyAnUnchangedLibraryGrant()
+    {
+        var document = new ManifestDocument { Items = new() { Item(WellFormedItemId, "A", Sig('a')) } };
+        var first = new DefaultHttpContext();
+        Assert.False(PeerShareController.ApplyManifestValidator(first, document));
+        var tag = ShareService.ComputeETag(document);
+        Assert.Equal("W/" + tag, first.Response.Headers.ETag.ToString());
+        Assert.Contains("private", first.Response.Headers.CacheControl.ToString(), StringComparison.Ordinal);
+
+        document.GeneratedAtUtc = DateTime.UtcNow;
+        var next = new DefaultHttpContext();
+        next.Request.Headers.IfNoneMatch = "\"other\", " + tag;
+        Assert.True(PeerShareController.ApplyManifestValidator(next, document));
+        next.Request.Headers.IfNoneMatch = first.Response.Headers.ETag;
+        Assert.True(PeerShareController.ApplyManifestValidator(next, document));
+        document.Items.Clear();
+        Assert.False(PeerShareController.ApplyManifestValidator(next, document));
+    }
+
+    [Fact]
+    public async Task SeriesLookupScopesByPeerAndSeasonIncludingUnnumberedSpecials()
+    {
+        var special = Item(WellFormedItemId, "Special", Sig('a'));
+        special.SeriesName = "  Example  ";
+        var regular = Item(WellFormedItemId, "Episode", Sig('b'));
+        regular.SeriesName = "Example";
+        regular.ParentIndexNumber = 1;
+        var document = new ManifestDocument { Items = new() { special, regular, Item(WellFormedItemId, "Other", Sig('c')) } };
+        await _cache.ReplacePeerManifestAsync("peer", document, TestContext.Current.CancellationToken);
+        Assert.Empty(_cache.GetSeriesItems("another", "Example", null));
+        Assert.Equal(2, _cache.GetSeriesItems("peer", "Example", null).Count);
+        Assert.Equal("Special", Assert.Single(_cache.GetSeriesItems("peer", "Example", 0)).Item.Name);
+        Assert.Equal("Episode", Assert.Single(_cache.GetSeriesItems("peer", "Example", 1)).Item.Name);
     }
 
     /// <summary>
@@ -242,6 +280,71 @@ public class ManifestCacheTests : IDisposable
         Assert.NotEqual(afterFirst, _cache.GetCatalogueVersion());
     }
 
+    [Fact]
+    public async Task UnchangedManifest_LeavesCatalogueRowsAndVersionUntouchedAndRestoresReachability()
+    {
+        var document = new ManifestDocument
+        {
+            Items = new List<ManifestItem> { Item(WellFormedItemId, "Film", Sig('a')) }
+        };
+        await _cache.ReplacePeerManifestAsync("peer", document, TestContext.Current.CancellationToken);
+        var version = _cache.GetCatalogueVersion();
+        var seen = _cache.GetItemsForPeer("peer").Single().LastSeenAt;
+        await _cache.MarkUnreachableAsync("peer", "offline");
+        document.GeneratedAtUtc = DateTime.UtcNow;
+
+        Assert.Equal(1, await _cache.ReplacePeerManifestAsync("peer", document, TestContext.Current.CancellationToken));
+        Assert.Equal(version, _cache.GetCatalogueVersion());
+        Assert.Equal(seen, _cache.GetItemsForPeer("peer").Single().LastSeenAt);
+        using var connection = _stateStore.OpenConnection();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT reachable, last_error, item_count FROM peer_state WHERE server_id = 'peer'";
+        using var reader = command.ExecuteReader();
+        Assert.True(reader.Read());
+        Assert.Equal(1L, reader.GetInt64(0));
+        Assert.True(reader.IsDBNull(1));
+        Assert.Equal(1L, reader.GetInt64(2));
+    }
+
+    [Fact]
+    public async Task EmptyManifest_ResyncKeepsPersistedStatusAndVersion()
+    {
+        var document = new ManifestDocument();
+        Assert.Equal(0, await _cache.ReplacePeerManifestAsync("peer", document, TestContext.Current.CancellationToken));
+        var version = _cache.GetCatalogueVersion();
+        var etag = _cache.GetStoredEtag("peer");
+        await _cache.MarkUnreachableAsync("peer", "offline");
+        Assert.Equal(0, await _cache.ReplacePeerManifestAsync("peer", document, TestContext.Current.CancellationToken));
+        Assert.Equal(version, _cache.GetCatalogueVersion());
+        Assert.Equal(etag, _cache.GetStoredEtag("peer"));
+        using var connection = _stateStore.OpenConnection();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT reachable FROM peer_state WHERE server_id = 'peer'";
+        Assert.Equal(1L, command.ExecuteScalar());
+    }
+
+    [Fact]
+    public async Task MetadataChanges_UpdateValidatorPayloadAndCatalogueVersion()
+    {
+        var item = Item(WellFormedItemId, "Film", Sig('b'));
+        item.MediaStreams.Add(new ManifestStream { Index = 0, Codec = "h264" });
+        item.ImageTags["Primary"] = "old";
+        var document = new ManifestDocument { Items = new List<ManifestItem> { item } };
+        await _cache.ReplacePeerManifestAsync("peer", document, TestContext.Current.CancellationToken);
+        var version = _cache.GetCatalogueVersion();
+        var etag = _cache.GetStoredEtag("peer");
+
+        item.ImageTags["Primary"] = "new";
+        item.MediaStreams[0].Codec = "hevc";
+        Assert.NotEqual(etag, ShareService.ComputeETag(document));
+        await _cache.ReplacePeerManifestAsync("peer", document, TestContext.Current.CancellationToken);
+
+        var stored = _cache.GetItemsForPeer("peer").Single().Item;
+        Assert.Equal("new", stored.ImageTags["Primary"]);
+        Assert.Equal("hevc", stored.MediaStreams[0].Codec);
+        Assert.NotEqual(version, _cache.GetCatalogueVersion());
+    }
+
     /// <summary>
     /// A stored etag is retrievable, which is what drives 304 change detection.
     /// </summary>
@@ -253,6 +356,46 @@ public class ManifestCacheTests : IDisposable
         await Store("peer-alice", ("itemA", "Alpha", Sig('4')));
 
         Assert.False(string.IsNullOrEmpty(_cache.GetStoredEtag("peer-alice")));
+    }
+
+    [Fact]
+    public async Task LegacyEtag_IsNotSentToAnOlderPeer()
+    {
+        await Store("peer", ("item", "Film", Sig('4')));
+        using (var connection = _stateStore.OpenConnection())
+        using (var command = connection.CreateCommand())
+        {
+            command.CommandText = "UPDATE peer_state SET manifest_etag = $etag WHERE server_id = 'peer'";
+            command.Parameters.AddWithValue("$etag", "\"old-id-only-validator\"");
+            command.ExecuteNonQuery();
+        }
+
+        Assert.Null(_cache.GetStoredEtag("peer"));
+        await Store("peer", ("item", "Updated metadata", Sig('4')));
+        Assert.Equal("Updated metadata", _cache.GetItemsForPeer("peer").Single().Name);
+        Assert.StartsWith("\"v2-", _cache.GetStoredEtag("peer"));
+    }
+
+    [Fact]
+    public async Task PeerSummary_ReportsLastSuccessfulSyncAndAllRetainedRows()
+    {
+        var empty = _cache.GetPeerSummary("peer");
+        Assert.Equal(0, empty.ItemCount);
+        Assert.Null(empty.LastItemSeenUtc);
+        Assert.Null(empty.LastSyncUtc);
+
+        await Store("peer", ("item", "Film", Sig('4')));
+        await Store("peer"); // Vanished rows remain available as stale entries.
+        var synced = _cache.GetPeerSummary("peer");
+        Assert.Equal(1, synced.ItemCount);
+        Assert.NotNull(synced.LastItemSeenUtc);
+        Assert.NotNull(synced.LastSyncUtc);
+
+        await _cache.MarkUnreachableAsync("peer", "offline");
+        var failed = _cache.GetPeerSummary("peer");
+        Assert.Equal(synced, failed);
+        await _cache.MarkReachableAsync("peer");
+        Assert.True(_cache.GetPeerSummary("peer").LastSyncUtc >= synced.LastSyncUtc);
     }
 
     /// <summary>

@@ -4,7 +4,6 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -158,7 +157,6 @@ public sealed class ShareService
 
         return new ManifestDocument
         {
-            ServerId = Plugin.Instance?.Id.ToString("N", CultureInfo.InvariantCulture) ?? string.Empty,
             GeneratedAtUtc = DateTime.UtcNow,
             Items = items
         };
@@ -389,6 +387,15 @@ public sealed class ShareService
                     Index = stream.Index,
                     Type = stream.Type.ToString(),
                     Codec = stream.Codec,
+                    Profile = stream.Profile,
+                    Level = stream.Level,
+                    AverageFrameRate = stream.AverageFrameRate,
+                    RealFrameRate = stream.RealFrameRate,
+                    BitDepth = stream.BitDepth,
+                    PixelFormat = stream.PixelFormat,
+                    IsInterlaced = stream.Type == MediaBrowser.Model.Entities.MediaStreamType.Video
+                        ? stream.IsInterlaced : null,
+                    ChannelLayout = stream.ChannelLayout,
                     Language = stream.Language,
                     IsDefault = stream.IsDefault,
                     Width = stream.Width,
@@ -632,15 +639,13 @@ public sealed class ShareService
     {
         ArgumentNullException.ThrowIfNull(document);
 
-        var material = new StringBuilder();
-        foreach (var item in document.Items)
-        {
-            material.Append(item.ItemId).Append('|')
-                .Append(item.IdentitySignature).Append('|')
-                .Append(item.SizeBytes).Append('\n');
-        }
-
-        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(material.ToString()));
-        return string.Create(CultureInfo.InvariantCulture, $"\"{Convert.ToHexStringLower(hash)[..32]}\"");
+        // The generation time changes on every request. All item fields, including artwork and
+        // stream metadata, affect the catalogue and must participate in the validator. The prefix
+        // prevents old ID-only validators from falsely matching after an upgrade.
+        using var hash = SHA256.Create();
+        using var stream = new CryptoStream(Stream.Null, hash, CryptoStreamMode.Write);
+        JsonSerializer.Serialize(stream, document.Items);
+        stream.FlushFinalBlock();
+        return string.Create(CultureInfo.InvariantCulture, $"\"v2-{Convert.ToHexStringLower(hash.Hash!)}\"");
     }
 }

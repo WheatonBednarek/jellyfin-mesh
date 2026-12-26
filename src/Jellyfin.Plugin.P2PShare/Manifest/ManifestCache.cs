@@ -44,8 +44,8 @@ public sealed class ManifestCache
     /// <returns>The number of items stored.</returns>
     /// <remarks>
     /// design-decisions §5.2: an item disappearing from the manifest marks it <b>stale, not deleted</b>.
-    /// Rows are therefore kept and only <c>last_seen_at</c> is refreshed, so a complete cache
-    /// file keeps working even if the peer never returns.
+    /// Rows are therefore kept so a complete cache file keeps working even if the peer never
+    /// returns. An unchanged manifest refreshes peer status without rewriting its item rows.
     /// </remarks>
     public async Task<int> ReplacePeerManifestAsync(
         string peerServerId,
@@ -56,9 +56,30 @@ public sealed class ManifestCache
         ArgumentNullException.ThrowIfNull(document);
 
         var now = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+        var etag = ShareService.ComputeETag(document);
 
         using var connection = _stateStore.OpenConnection();
         using var transaction = connection.BeginTransaction();
+
+        cancellationToken.ThrowIfCancellationRequested();
+        using (var unchanged = connection.CreateCommand())
+        {
+            unchanged.Transaction = transaction;
+            unchanged.CommandText = """
+                UPDATE peer_state SET last_sync_at = $now, reachable = 1, last_error = NULL
+                WHERE server_id = $peer AND manifest_etag = $etag
+                RETURNING item_count
+                """;
+            unchanged.Parameters.AddWithValue("$peer", peerServerId);
+            unchanged.Parameters.AddWithValue("$etag", etag);
+            unchanged.Parameters.AddWithValue("$now", now);
+            var count = unchanged.ExecuteScalar();
+            if (count is not null)
+            {
+                transaction.Commit();
+                return Convert.ToInt32(count, CultureInfo.InvariantCulture);
+            }
+        }
 
         var stored = 0;
 
@@ -142,7 +163,7 @@ public sealed class ManifestCache
                 """;
             peerCommand.Parameters.AddWithValue("$peer", peerServerId);
             peerCommand.Parameters.AddWithValue("$now", now);
-            peerCommand.Parameters.AddWithValue("$etag", ShareService.ComputeETag(document));
+            peerCommand.Parameters.AddWithValue("$etag", etag);
             // The count we actually accepted, not what the peer claimed: item_count drives the
             // channel's data version, and reporting advertised-but-rejected items would make it
             // disagree with the rows that exist.
@@ -215,6 +236,48 @@ public sealed class ManifestCache
             + "FROM manifest_item WHERE peer_server_id = $peer "
             + "ORDER BY name COLLATE NOCASE, cache_key",
             command => command.Parameters.AddWithValue("$peer", peerServerId));
+
+    // Filter on manifest columns before deserializing. Opening one season
+    // should not load every film, cast list and episode the peer advertises.
+    internal IReadOnlyList<StoredManifestItem> GetSeriesItems(string peerServerId, string series, int? season)
+        => Query(
+            """
+            SELECT cache_key, peer_server_id, peer_item_id, name, kind, size_bytes, payload_json, last_seen_at
+            FROM manifest_item
+            WHERE peer_server_id = $peer AND trim(series_name, char(32, 9, 10, 13)) = $series
+                AND ($season IS NULL OR coalesce(parent_index, 0) = $season)
+            ORDER BY name COLLATE NOCASE, cache_key
+            """,
+            command =>
+            {
+                command.Parameters.AddWithValue("$peer", peerServerId);
+                command.Parameters.AddWithValue("$series", series);
+                command.Parameters.AddWithValue("$season", (object?)season ?? DBNull.Value);
+            });
+
+    /// <summary>Gets the persisted status of one peer without loading its item payloads.</summary>
+    /// <param name="peerServerId">Peer server id.</param>
+    /// <returns>Known row count, latest item sighting and latest successful sync.</returns>
+    public (int ItemCount, DateTime? LastItemSeenUtc, DateTime? LastSyncUtc) GetPeerSummary(string peerServerId)
+    {
+        ArgumentNullException.ThrowIfNull(peerServerId);
+        using var connection = _stateStore.OpenConnection();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT COUNT(*), MAX(last_seen_at),
+                (SELECT last_sync_at FROM peer_state WHERE server_id = $peer)
+            FROM manifest_item WHERE peer_server_id = $peer
+            """;
+        command.Parameters.AddWithValue("$peer", peerServerId);
+        using var reader = command.ExecuteReader();
+        reader.Read();
+        return (reader.GetInt32(0), ReadUtc(reader, 1), ReadUtc(reader, 2));
+    }
+
+    private static DateTime? ReadUtc(Microsoft.Data.Sqlite.SqliteDataReader reader, int ordinal)
+        => reader.IsDBNull(ordinal)
+            ? null
+            : DateTime.Parse(reader.GetString(ordinal), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
 
     /// <summary>
     /// Looks up a single item by cache key.
@@ -327,7 +390,9 @@ public sealed class ManifestCache
         command.Parameters.AddWithValue("$peer", peerServerId);
 
         var value = command.ExecuteScalar();
-        return value is null or DBNull ? null : (string)value;
+        // Legacy validators only covered IDs and sizes. Sending one to an older peer could yield
+        // 304 while artwork or stream metadata has changed, so force a full refresh after upgrade.
+        return value is string etag && etag.StartsWith("\"v2-", StringComparison.Ordinal) ? etag : null;
     }
 
     /// <summary>

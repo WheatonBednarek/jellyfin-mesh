@@ -247,6 +247,30 @@ public class ManifestStream
     /// </summary>
     public string? Codec { get; set; }
 
+    /// <summary>Gets or sets the codec profile, when known.</summary>
+    public string? Profile { get; set; }
+
+    /// <summary>Gets or sets the codec level, when known.</summary>
+    public double? Level { get; set; }
+
+    /// <summary>Gets or sets the average frame rate, when known.</summary>
+    public float? AverageFrameRate { get; set; }
+
+    /// <summary>Gets or sets the real frame rate, when known.</summary>
+    public float? RealFrameRate { get; set; }
+
+    /// <summary>Gets or sets the bit depth, when known.</summary>
+    public int? BitDepth { get; set; }
+
+    /// <summary>Gets or sets the pixel format, when known.</summary>
+    public string? PixelFormat { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether the stream is interlaced, when known.</summary>
+    public bool? IsInterlaced { get; set; }
+
+    /// <summary>Gets or sets the audio channel layout, when known.</summary>
+    public string? ChannelLayout { get; set; }
+
     /// <summary>
     /// Gets or sets the ISO 639-2 language code.
     /// </summary>
