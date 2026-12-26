@@ -38,8 +38,11 @@ var itemsResult = await GetChannelItems(
   (`item.ExternalId = info.Id`, :1115)
 - `"root"` exists only as a cache-filename literal (:916); it is never passed to the plugin
 
-`InternalChannelItemQuery` (:859-867): `StartIndex`/`Limit`/`SortBy`/`SortDescending` are **never
-populated** (sort field hard-coded null/false at :725-726). **Implement your own paging.**
+Jellyfin builds `InternalChannelItemQuery` without `StartIndex` or `Limit` (:859–867).
+Return the full folder in that case. `GetChannelItemsInternal` reconciles all returned IDs
+with the library and then applies the client query (:709–789). A default limit here hides
+everything after the first page. Supply empty genre and studio lists for untagged titles.
+`GetChannelItemEntityAsync` enumerates both collections unconditionally (:1030–1031).
 
 `ChannelItemType` (`Channels/ChannelItemType.cs:6-17`) has exactly two values: `Media = 0`, `Folder = 1`.
 For `Type == Media`, `item.Path = info.MediaSources.FirstOrDefault()?.Path` (:1131) — **first element wins**.

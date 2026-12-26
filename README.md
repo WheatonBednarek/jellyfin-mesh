@@ -73,7 +73,8 @@ Peers are paired with a dedicated Jellyfin account. Set this up once on each sid
 3. Restrict the account to the libraries you are sharing. If you leave Jellyfin's default library
    access in place, the peer account can reach your entire server.
 4. Exchange the username, password, and your Server ID with your peer, out of band.
-5. Enter them on the configuration page and press **Sync**.
+5. Save the peer on the configuration page. Run **Sync shared item manifests from peers**
+   in Scheduled Tasks and open **My Media → Shared**.
 
 The full runbook, including the rest of the `UserPolicy` to apply, is in
 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).

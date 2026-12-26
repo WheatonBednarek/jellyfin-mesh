@@ -102,7 +102,7 @@ On each side, add a peer with:
 
 | Field | Value |
 |---|---|
-| Name | A display name, e.g. `Alice`. Renders as "Alice's Library". |
+| Name | A display name such as `Alice`. With multiple peers this labels a folder under Shared. |
 | Base URL | `https://alice.example:8920` |
 | Peer server ID | The peer's Server ID — used to keep your session distinct from other peers' |
 | Username / Password | The `peer-*` account the peer created for you |
@@ -111,7 +111,14 @@ The **peer server ID matters**: Jellyfin permits only one token per (user, devic
 device id would make two peers evict each other's sessions. The plugin derives a stable, distinct
 device id per peer.
 
-Then press **Sync**. The peer's shared items appear in "My Media" as *"Alice's Library"*.
+Save the configuration. To sync immediately, run **Sync shared item manifests from peers**
+in Scheduled Tasks or use the admin endpoint `POST /P2PShare/Sync`. Check the result in
+`GET /P2PShare/Peers/Status`, then open **My Media → Shared**. A single peer's titles
+appear directly in Shared. With several peers, choose the relevant library folder.
+
+The manifest includes individual episodes. The first page in Shared lists series and
+season folders, so its total may differ. Verify a later page and open a season as well.
+The first load of a large library can take several minutes while Jellyfin indexes it.
 
 ## Daily operation
 

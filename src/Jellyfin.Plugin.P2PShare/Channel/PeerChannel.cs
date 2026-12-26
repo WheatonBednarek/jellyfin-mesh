@@ -109,7 +109,8 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
     // empty — collapsing this to a constant. ChannelManager hashes DataVersion into its on-disk
     // channel cache filename, so a constant value means the item list is served from cache
     // forever and a newly synced manifest is never shown.
-    public string DataVersion => _manifestCache.GetCatalogueVersion();
+    // Older cache files can describe a partial folder even after an interrupted refresh.
+    public string DataVersion => "full-folder-v2-" + _manifestCache.GetCatalogueVersion();
 
     /// <inheritdoc />
     public string HomePageUrl => string.Empty;
@@ -639,15 +640,14 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
             OfficialRating = item.OfficialRating,
             CommunityRating = item.CommunityRating,
             RunTimeTicks = item.RunTimeTicks,
-            Genres = item.Genres.Count > 0 ? new List<string>(item.Genres) : null,
-            Studios = item.Studios.Count > 0 ? new List<string>(item.Studios) : null,
+            // ChannelManager enumerates these even if the owner has no metadata.
+            Genres = new List<string>(item.Genres),
+            Studios = new List<string>(item.Studios),
             People = BuildPeople(item),
             IndexNumber = item.IndexNumber,
             ParentIndexNumber = item.ParentIndexNumber,
             SeriesName = item.SeriesName,
-            ProviderIds = item.ProviderIds.Count > 0
-                ? new Dictionary<string, string>(item.ProviderIds, StringComparer.OrdinalIgnoreCase)
-                : null,
+            ProviderIds = new Dictionary<string, string>(item.ProviderIds, StringComparer.OrdinalIgnoreCase),
 
             // Channel artwork is consumed as a URL: ChannelManager calls
             // SetImagePath(ImageType.Primary, info.ImageUrl) (ChannelManager.cs:1133-1135), so
@@ -1208,11 +1208,11 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
     public IEnumerable<ImageType> GetSupportedChannelImages() => Array.Empty<ImageType>();
 
     /// <summary>
-    /// Applies paging ourselves.
+    /// Returns the whole folder unless the caller explicitly requests a page.
     /// </summary>
     /// <remarks>
-    /// Verified: <c>InternalChannelItemQuery.StartIndex</c>/<c>Limit</c> are never populated
-    /// (ChannelManager.cs:725-726 passes null), so the server does not page for us.
+    /// Jellyfin 12.4 reconciles the provider response with the library before it applies
+    /// client paging. Truncating that response makes every later item look absent.
     /// </remarks>
     private static IReadOnlyList<ChannelItemInfo> ApplyPaging(List<ChannelItemInfo> items, InternalChannelItemQuery query)
     {
@@ -1226,7 +1226,12 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback
             return Array.Empty<ChannelItemInfo>();
         }
 
-        var limit = query.Limit is > 0 ? query.Limit.Value : 100;
+        if (start == 0 && query.Limit is not > 0)
+        {
+            return ordered;
+        }
+
+        var limit = query.Limit is > 0 ? query.Limit.Value : ordered.Count - start;
         return ordered.Skip(start).Take(limit).ToList();
     }
 
