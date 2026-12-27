@@ -48,7 +48,8 @@ public class ImportPathRoutingTests
         }
         finally
         {
-            Cleanup(movies, tv, Path.GetDirectoryName(source)!);
+            Cleanup(movies, tv);
+            File.Delete(source);
         }
     }
 
@@ -83,7 +84,8 @@ public class ImportPathRoutingTests
         }
         finally
         {
-            Cleanup(root, Path.GetDirectoryName(source)!);
+            Cleanup(root);
+            File.Delete(source);
         }
     }
 
@@ -113,7 +115,8 @@ public class ImportPathRoutingTests
         }
         finally
         {
-            Cleanup(movies, Path.GetDirectoryName(source)!);
+            Cleanup(movies);
+            File.Delete(source);
         }
     }
 
@@ -148,7 +151,8 @@ public class ImportPathRoutingTests
         }
         finally
         {
-            Cleanup(root, Path.GetDirectoryName(source)!);
+            Cleanup(root);
+            File.Delete(source);
         }
     }
 
@@ -174,7 +178,8 @@ public class ImportPathRoutingTests
         }
         finally
         {
-            Cleanup(root, Path.GetDirectoryName(source)!);
+            Cleanup(root);
+            File.Delete(source);
         }
     }
 

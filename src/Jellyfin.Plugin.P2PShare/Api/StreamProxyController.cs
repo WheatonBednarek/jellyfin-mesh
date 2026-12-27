@@ -192,9 +192,7 @@ public class StreamProxyController : ControllerBase
             return StatusCode(StatusCodes.Status416RangeNotSatisfiable);
         }
 
-        // A multi-range request is answered with the whole entity, which RFC 9110 permits when
-        // the server does not support multipart ranges — but it must still be a truthful full
-        // response, so the resident clamp below applies to it exactly as it does to a plain GET.
+        // Serve the whole entity for multi-range requests. The relay does not emit multipart bodies.
         var wantsWholeEntity = disposition is RangeDisposition.None or RangeDisposition.MultipleRanges;
         if (wantsWholeEntity)
         {
@@ -227,9 +225,6 @@ public class StreamProxyController : ControllerBase
             if (totalForHead is { } headTotal)
             {
                 Response.ContentLength = headTotal;
-                Response.Headers[HeaderNames.ContentRange] = string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"bytes 0-{headTotal - 1}/{headTotal}");
             }
 
             Response.ContentType = ResolveContentType(stored.Item.Container);
@@ -262,12 +257,7 @@ public class StreamProxyController : ControllerBase
             return StatusCode(StatusCodes.Status502BadGateway, "The peer could not supply this item.");
         }
 
-        // The response may only promise bytes that exist on disk. range.ResidentEnd is the
-        // exclusive end the coordinator has actually made readable. Clamping to it is what keeps
-        // Content-Length honest for a file that is still growing; without it a bounded seek into
-        // undownloaded territory advertised a length the FileStream could not produce, which
-        // HTTP/2 answers with RST_STREAM and HTTP/1.1 as a silently truncated body.
-        var total = range.TotalBytes > 0 ? range.TotalBytes : stored.Item.SizeBytes;
+        var total = range.TotalBytes;
 
         // Hand the reader registration to ASP.NET. RangeStream is the ONLY releaser of the
         // handle's reader count, and FileStreamResult disposes only the inner stream, so without
@@ -277,100 +267,25 @@ public class StreamProxyController : ControllerBase
         Response.RegisterForDispose(range);
         var contentTypeResolved = ResolveContentType(stored.Item.Container);
 
-        if (wantsWholeEntity)
-        {
-            // Whole-file request with no Range header. Expose the entity, but never advertise
-            // more than is resident: either send a truthful 206 covering the resident window, or
-            // let chunked transfer describe a growing body.
-            var residentLength = Math.Max(0, range.ResidentEnd - offset);
-            var fullyResident = total > 0 && residentLength >= total - offset;
-
-            if (total > 0)
-            {
-                Response.Headers[HeaderNames.AcceptRanges] = "bytes";
-
-                if (fullyResident)
-                {
-                    // Everything is already on disk, so a plain 200 with a real length is honest.
-                    Response.ContentLength = total - offset;
-                }
-                else
-                {
-                    // Still downloading. `LengthLimitedStream.Length` is what ASP.NET turns into
-                    // Content-Length, so pinning the wrapper to `total` here would re-introduce
-                    // exactly the lie this branch exists to avoid. Pin it to the resident prefix
-                    // and let the response be a truthful 206; the client re-requests the rest.
-                    Response.StatusCode = StatusCodes.Status206PartialContent;
-                    Response.Headers[HeaderNames.ContentRange] = string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"bytes {offset}-{range.ResidentEnd - 1}/{total}");
-                    Response.ContentLength = residentLength;
-                }
-            }
-            else
-            {
-                Response.Headers[HeaderNames.AcceptRanges] = "bytes";
-            }
-
-            // Expose exactly the bytes that exist. When the size is unknown the wrapper limit
-            // stays -1 so the stream reports no length and ASP.NET uses chunked transfer, which is
-            // the correct encoding for a body whose end is not yet known.
-            var wholeStream = total > 0
-                ? new LengthLimitedStream(range.Stream, residentLength)
-                : range.Stream;
-
-            return new FileStreamResult(wholeStream, contentTypeResolved);
-        }
-
-        // Partial content. Emit explicit, truthful headers: Jellyfin relays these verbatim and
-        // a lying Content-Range breaks seeking.
-        var end = length is { } len && len > 0
-            ? offset + len - 1
-            : (total > 0 ? total - 1 : offset);
-
-        // Clamp the advertised end to what is resident. A bounded range past the downloaded
-        // region is answered with the prefix that actually exists rather than a broken promise.
-        var maxResidentEnd = range.ResidentEnd - 1;
-        if (maxResidentEnd < offset)
-        {
-            // Nothing at all is resident for this offset. That is a genuine 416.
-            Response.Headers[HeaderNames.ContentRange] = total > 0
-                ? string.Create(CultureInfo.InvariantCulture, $"bytes */{total}")
-                : "bytes */*";
-            await range.DisposeAsync().ConfigureAwait(false);
-            return StatusCode(StatusCodes.Status416RangeNotSatisfiable);
-        }
-
-        if (end > maxResidentEnd)
-        {
-            end = maxResidentEnd;
-        }
-
-        Response.StatusCode = StatusCodes.Status206PartialContent;
+        // A known-length response is backed by a progressive reader or a verified peer
+        // range. Both stop at the requested end, independently of read-ahead progress.
+        var bodyLength = range.Length;
         Response.Headers[HeaderNames.AcceptRanges] = "bytes";
+        if (!wantsWholeEntity)
+        {
+            if (bodyLength == 0)
+            {
+                Response.Headers[HeaderNames.ContentRange] = $"bytes */{total}";
+                return StatusCode(StatusCodes.Status416RangeNotSatisfiable);
+            }
 
-        if (total > 0)
-        {
+            Response.StatusCode = StatusCodes.Status206PartialContent;
             Response.Headers[HeaderNames.ContentRange] = string.Create(
-                CultureInfo.InvariantCulture,
-                $"bytes {offset}-{end}/{total}");
-            Response.ContentLength = end - offset + 1;
-        }
-        else
-        {
-            Response.Headers[HeaderNames.ContentRange] = string.Create(
-                CultureInfo.InvariantCulture,
-                $"bytes {offset}-{end}/*");
+                CultureInfo.InvariantCulture, $"bytes {offset}-{offset + bodyLength - 1}/{total}");
         }
 
-        // Expose exactly the requested range. Without this, ASP.NET derives Content-Length from the
-        // underlying file (which the coordinator reads ahead of), so a 1 KiB request advertised a
-        // megabyte and the headers stopped being truthful.
-        var limited = end >= offset
-            ? new LengthLimitedStream(range.Stream, end - offset + 1)
-            : range.Stream;
-
-        return new FileStreamResult(limited, contentTypeResolved);
+        Response.ContentLength = bodyLength;
+        return new FileStreamResult(range.Stream, contentTypeResolved);
     }
 
     /// <summary>
@@ -500,13 +415,18 @@ public class StreamProxyController : ControllerBase
             return RangeDisposition.Single;
         }
 
-        length = end - offset + 1;
+        // Avoid overflow for a valid start and a very large inclusive end.
+        if (end - offset < long.MaxValue)
+        {
+            length = end - offset + 1;
+        }
         return RangeDisposition.Single;
     }
 
     private static string? ResolveLocalPath(CacheEntryRecord? record, string cacheKey)
     {
-        if (record?.FinalPath is { Length: > 0 } final && System.IO.File.Exists(final))
+        if (record is { State: CacheEntryState.Complete, FinalPath: { Length: > 0 } final }
+            && System.IO.File.Exists(final))
         {
             return final;
         }

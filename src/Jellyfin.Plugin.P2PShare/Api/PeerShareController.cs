@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net.Mime;
 using System.Threading;
 using System.Threading.Tasks;
@@ -10,6 +11,7 @@ using MediaBrowser.Common.Api;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Net.Http.Headers;
 
 namespace Jellyfin.Plugin.P2PShare.Api;
 
@@ -61,6 +63,7 @@ public class PeerShareController : ControllerBase
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The manifest, or 403 when sharing is off.</returns>
     [HttpGet("Manifest")]
+    [ProducesResponseType(StatusCodes.Status304NotModified)]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     public async Task<ActionResult<ManifestDocument>> GetManifest(CancellationToken cancellationToken)
@@ -79,8 +82,24 @@ public class PeerShareController : ControllerBase
 
         var document = await _shareService.BuildAsync(Configuration, ResolveGrantedLibraryIds(), cancellationToken)
             .ConfigureAwait(false);
-        Response.Headers.ETag = ShareService.ComputeETag(document);
+        document.ServerId = _validator.LocalServerId;
+        if (ApplyManifestValidator(HttpContext, document))
+        {
+            return StatusCode(StatusCodes.Status304NotModified);
+        }
+
         return document;
+    }
+
+    // Only compare after authorization and library scoping. The timestamp can change
+    // without any catalogue change, so the HTTP validator uses weak comparison.
+    internal static bool ApplyManifestValidator(HttpContext context, ManifestDocument document)
+    {
+        var tag = new EntityTagHeaderValue(ShareService.ComputeETag(document), isWeak: true);
+        context.Response.GetTypedHeaders().ETag = tag;
+        context.Response.Headers.CacheControl = "private, no-cache";
+        return context.Request.GetTypedHeaders().IfNoneMatch?.Any(
+            candidate => candidate.Equals(EntityTagHeaderValue.Any) || candidate.Compare(tag, useStrongComparison: false)) == true;
     }
 
     /// <summary>

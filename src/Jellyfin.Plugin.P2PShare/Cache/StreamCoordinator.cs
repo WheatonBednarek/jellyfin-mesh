@@ -71,7 +71,7 @@ public sealed class StreamCoordinator
     /// Small enough that playback starts promptly, large enough that a sequential reader is not
     /// immediately starved. Continuation is handled by the background prefetch.
     /// </remarks>
-    private const long InitialChunkBytes = 4L * 1024 * 1024;
+    internal const long InitialChunkBytes = 256L * 1024;
 
     /// <summary>
     /// Size of the copy buffer used when relaying peer bytes into the cache.
@@ -135,96 +135,89 @@ public sealed class StreamCoordinator
         var cacheKey = item.IdentitySignature;
         var handle = await _cacheStore.GetOrCreateHandleAsync(configuration, cacheKey).ConfigureAwait(false);
 
-        var total = item.SizeBytes > 0 ? item.SizeBytes : -1;
-        if (total > 0)
+        var total = item.SizeBytes > 0 ? item.SizeBytes : handle.TotalBytes;
+        if (total <= 0)
         {
-            handle.SetTotalBytes(total);
+            // Older manifests can omit the size. Discover it on the first GET before
+            // computing the response bounds. Never mistake an initial buffer for EOF.
+            using var probe = await OpenPeerRangeAsync(peer, item, 0, 1, -1, cancellationToken).ConfigureAwait(false);
+            total = (probe.StatusCode == HttpStatusCode.PartialContent
+                ? probe.Content.Headers.ContentRange?.Length
+                : probe.Content.Headers.ContentLength) ?? -1;
+            if (total <= 0)
+            {
+                throw new IOException("The peer did not supply the original file length.");
+            }
         }
 
-        // Clamp the request to the known size so a client asking for more than exists
-        // still gets a well-formed response.
-        if (total > 0 && offset >= total)
+        handle.SetTotalBytes(total);
+        offset = Math.Min(offset, total);
+        var effectiveLength = Math.Min(length ?? total - offset, total - offset);
+
+        // A probe near the end of an MP4 must not download the gap. Relay that
+        // range directly without creating a sparse file or advancing its extent.
+        if (effectiveLength > 0 && offset > handle.TrackedExtent)
         {
-            offset = total;
-            length = 0;
+            var response = await OpenPeerRangeAsync(peer, item, offset, effectiveLength, total, cancellationToken)
+                .ConfigureAwait(false);
+            try
+            {
+                var body = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+                return new RangeStream(new LengthLimitedStream(body, effectiveLength), response, effectiveLength, total);
+            }
+            catch
+            {
+                response.Dispose();
+                throw;
+            }
         }
 
-        var effectiveLength = length ?? (total > 0 ? total - offset : -1);
-        var requiredEnd = offset;
+        var end = checked(offset + effectiveLength);
 
-        // Make sure the interval we are about to hand out is actually on disk. This blocks
-        // until it is, which is what makes a seek into undownloaded territory work.
-        if (effectiveLength != 0)
+        async Task ExtendAsync(long position, CancellationToken ct)
         {
-            // BLOCK only on what the caller actually asked for.
-            //
-            // Read-ahead must not be part of this: blocking until a whole read-ahead window
-            // arrives delays the first byte, and a player that receives nothing spins. An open
-            // ended request ("bytes=N-") is the one case with no explicit end, so it blocks on
-            // a modest amount and lets the background prefetch continue from there.
-            requiredEnd = effectiveLength > 0
-                ? offset + effectiveLength
-                : offset + InitialChunkBytes;
-
-            if (total > 0)
-            {
-                requiredEnd = Math.Min(requiredEnd, total);
-            }
-
-            // Guard the arithmetic before it reaches the peer. A client may send an absurd
-            // offset (e.g. bytes=9223372036854775807-) and, when the item's size is unknown,
-            // offset + InitialChunkBytes overflows into a negative range request.
-            if (requiredEnd < offset)
-            {
-                requiredEnd = total > 0 ? total : offset;
-            }
-
+            var requiredEnd = position + Math.Min(end - position, InitialChunkBytes);
             await handle.EnsureExtentAsync(
                 requiredEnd,
-                (from, want, ct) => FetchIntoCacheAsync(configuration, peer, item, handle, from, (int)Math.Min(want, int.MaxValue), ct),
-                cancellationToken).ConfigureAwait(false);
+                (from, want, token) => FetchIntoCacheAsync(configuration, peer, item, handle, from, (int)Math.Min(want, int.MaxValue), token),
+                ct).ConfigureAwait(false);
 
-            // Then extend further in the BACKGROUND, so linear playback stays ahead without
-            // making the current request wait for bytes it does not need yet.
-            QueueReadAhead(configuration, peer, item, handle, requiredEnd, total, cancellationToken);
-
-            // Record progress so the entry exists in the database. Without this the cache file
-            // grows on disk with no row describing it: completeness is never detected, promotion
-            // never runs, eviction cannot see it, and a restart forgets it entirely.
-            // Verified at runtime: a full 2.7 GB .part file with an empty cache_entry table.
-            await PersistProgressAsync(configuration, handle, item).ConfigureAwait(false);
-
-            // Record the play for LRU ordering. TouchAsync had no caller at all, so
-            // last_played_at stayed NULL for every row and eviction — which orders by
-            // COALESCE(last_played_at, verified_at) — silently degraded to "oldest download
-            // first". A film watched five minutes ago was evicted before one downloaded last
-            // week and never opened, which is the opposite of the documented policy.
-            await TouchAsync(handle.CacheKey).ConfigureAwait(false);
-
-            // If that fill completed the file, verify and promote it now. Doing it here — rather
-            // than only in the nightly sweep — means a watched item becomes a normal cache entry
-            // (hash-verified, renamed off .part) as soon as it is fully downloaded.
-            await TryFinalizeAsync(handle, item, cancellationToken).ConfigureAwait(false);
+            // The background writer records its own progress. Avoid a database write for
+            // every small read that catches up to it, and create the row before it can finish.
+            if (!handle.IsFillInProgress)
+            {
+                await PersistProgressAsync(configuration, handle, item).ConfigureAwait(false);
+                if (handle.IsComplete)
+                {
+                    await TryFinalizeAsync(handle, item, ct).ConfigureAwait(false);
+                }
+                else if (handle.TrackedExtent < end)
+                {
+                    QueueReadAhead(configuration, peer, item, handle, handle.TrackedExtent, end, cancellationToken);
+                }
+            }
         }
 
-        var stream = await handle.OpenReadAsync(cancellationToken).ConfigureAwait(false);
-        stream.Seek(offset, SeekOrigin.Begin);
-
-        // What is actually guaranteed to be readable from the extent, as an exclusive end
-        // offset. The caller MUST clamp its headers to this: the cache file grows ahead of any
-        // one response, and Content-Length may never promise bytes that are not on disk yet.
-        //
-        // Verified against the handle's own extent rather than trusting the request: a peer that
-        // died part-way through a fill leaves the extent short of requiredEnd, and the response
-        // must describe what is really there.
-        var residentEnd = Math.Max(offset, Math.Min(requiredEnd, handle.TrackedExtent));
-        if (total > 0)
+        if (effectiveLength != 0)
         {
-            residentEnd = Math.Min(residentEnd, total);
+            await ExtendAsync(offset, cancellationToken).ConfigureAwait(false);
+            await TouchAsync(handle.CacheKey).ConfigureAwait(false);
         }
 
-        // Release the reader registration when the response finishes with this stream.
-        return new RangeStream(stream, handle, effectiveLength, total, residentEnd: residentEnd);
+        FileStream file;
+        // The verifier can rename the part file between path selection and opening it.
+        using (await _cacheStore.AcquireKeyGateAsync(cacheKey).ConfigureAwait(false))
+        {
+            file = await handle.OpenReadAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        file.Seek(offset, SeekOrigin.Begin);
+        var residentEnd = Math.Min(handle.TrackedExtent, end);
+        Stream stream = residentEnd < end
+            ? new ProgressiveReadStream(file, end, () => handle.TrackedExtent, ExtendAsync)
+            : new LengthLimitedStream(file, Math.Max(0, residentEnd - offset));
+
+        return new RangeStream(stream, handle, effectiveLength, total, residentEnd);
     }
 
     /// <summary>
@@ -376,7 +369,8 @@ public sealed class StreamCoordinator
     /// <param name="item">The manifest item.</param>
     /// <param name="handle">The cache entry handle.</param>
     /// <param name="from">Offset the foreground request already reached.</param>
-    /// <param name="total">Total size, or -1 when unknown.</param>
+    /// <param name="responseEnd">Exclusive end of this response.</param>
+    /// <param name="requestCancellationToken">Stops read-ahead if the player leaves.</param>
     /// <remarks>
     /// Deliberately fire-and-forget and failure-tolerant. A background fill that fails is not an
     /// error the user should see: the next foreground read simply re-requests those bytes. This
@@ -389,7 +383,7 @@ public sealed class StreamCoordinator
         ManifestItem item,
         CacheEntryHandle handle,
         long from,
-        long total,
+        long responseEnd,
         CancellationToken requestCancellationToken)
     {
         // A request that is already cancelled (the player disconnected while we were filling the
@@ -401,14 +395,12 @@ public sealed class StreamCoordinator
             return;
         }
 
-        if (total > 0 && from >= total)
+        if (from >= responseEnd)
         {
             return;
         }
 
-        var target = total > 0
-            ? Math.Min(from + ReadAheadBytes, total)
-            : from + ReadAheadBytes;
+        var target = from + Math.Min(responseEnd - from, ReadAheadBytes);
 
         // Tie the background fill to the request that spawned it. When the client goes away the
         // token fires and the read-ahead stops instead of continuing to consume peer bandwidth.
@@ -430,6 +422,11 @@ public sealed class StreamCoordinator
                             (int)Math.Min(want, int.MaxValue),
                             ct),
                         readAheadCts.Token).ConfigureAwait(false);
+
+                    if (!handle.IsComplete)
+                    {
+                        await PersistProgressAsync(configuration, handle, item).ConfigureAwait(false);
+                    }
 
                     // Finalize HERE as well as on the foreground path.
                     //
@@ -497,6 +494,55 @@ public sealed class StreamCoordinator
         }
     }
 
+    internal static void RecordRelayBytes(long count) => Interlocked.Add(ref _fetchBytes, count);
+
+    private async Task<HttpResponseMessage> OpenPeerRangeAsync(
+        PeerConfig peer,
+        ManifestItem item,
+        long from,
+        long want,
+        long total,
+        CancellationToken cancellationToken)
+    {
+        var client = _clientFactory.GetClient(peer);
+        using var request = new HttpRequestMessage(
+            HttpMethod.Get,
+            client.BuildUri("/P2PShare/Blob/" + Uri.EscapeDataString(item.ItemId)));
+
+        if (!string.IsNullOrEmpty(peer.AccessToken))
+        {
+            request.Headers.TryAddWithoutValidation(
+                "Authorization",
+                string.Concat("MediaBrowser Token=\"", peer.AccessToken, "\""));
+        }
+
+        // Ask for exactly the interval we are missing. The peer's blob endpoint is
+        // range-correct against real files, so this resolves a seek directly.
+        request.Headers.Range = new RangeHeaderValue(from, from + want - 1);
+
+        var response = await client.Http
+            .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+            .ConfigureAwait(false);
+
+        var range = response.Content.Headers.ContentRange;
+        var length = response.Content.Headers.ContentLength;
+        if ((response.StatusCode == HttpStatusCode.PartialContent
+                && range?.From == from && range.To == from + want - 1
+                && string.Equals(range.Unit, "bytes", StringComparison.OrdinalIgnoreCase)
+                && (length is null || length == want)
+                && (total <= 0 || range.Length is null || range.Length == total))
+            || (response.StatusCode == HttpStatusCode.OK && from == 0
+                && (total <= 0 || length is null || length == total)))
+        {
+            Interlocked.Increment(ref _fetchCalls);
+            return response;
+        }
+
+        response.Dispose();
+        throw new IOException(
+            $"Peer returned HTTP {(int)response.StatusCode} without the requested range at offset {from}.");
+    }
+
     /// <summary>
     /// Fetches a byte range from the peer and appends it at the cache's high-water mark.
     /// </summary>
@@ -527,58 +573,13 @@ public sealed class StreamCoordinator
             want = (int)Math.Min(want, total - from);
         }
 
-        var client = _clientFactory.GetClient(peer);
-        using var request = new HttpRequestMessage(
-            HttpMethod.Get,
-            client.BuildUri("/P2PShare/Blob/" + Uri.EscapeDataString(item.ItemId)));
-
-        if (!string.IsNullOrEmpty(peer.AccessToken))
-        {
-            request.Headers.TryAddWithoutValidation(
-                "Authorization",
-                string.Concat("MediaBrowser Token=\"", peer.AccessToken, "\""));
-        }
-
-        // Ask for exactly the interval we are missing. The peer's blob endpoint is
-        // range-correct against real files, so this resolves a seek directly.
-        request.Headers.Range = new RangeHeaderValue(from, from + want - 1);
-
-        using var response = await client.Http
-            .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
-            .ConfigureAwait(false);
-
-        // 200 means the peer ignored the range and is sending the whole file; accept it only
-        // if it starts at zero, otherwise the cache would gain a hole.
-        if (response.StatusCode == HttpStatusCode.OK && from != 0)
-        {
-            throw new InvalidOperationException(
-                string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"Peer {peer.Name} ignored range request at offset {from} for item {item.ItemId}."));
-        }
-
-        if (response.StatusCode is not (HttpStatusCode.OK or HttpStatusCode.PartialContent))
-        {
-            throw new IOException(
-                string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"Peer returned HTTP {(int)response.StatusCode} for item {item.ItemId}."));
-        }
-
-        if (response.Content.Headers.ContentLength is { } declared && declared > 0)
-        {
-            if (total <= 0 && response.Content.Headers.ContentRange?.Length is { } rangeTotal)
-            {
-                handle.SetTotalBytes(rangeTotal);
-            }
-        }
+        using var response = await OpenPeerRangeAsync(peer, item, from, want, total, cancellationToken).ConfigureAwait(false);
 
         await using var source = await response.Content
             .ReadAsStreamAsync(cancellationToken)
             .ConfigureAwait(false);
 
-        Interlocked.Increment(ref _fetchCalls);
-        var buffer = new byte[CopyBufferBytes];
+        var buffer = new byte[Math.Min(want, CopyBufferBytes)];
         long written = 0;
 
         while (written < want)
@@ -607,9 +608,18 @@ public sealed class StreamCoordinator
 /// </summary>
 public sealed class RangeStream : IAsyncDisposable, IDisposable
 {
-    private readonly CacheEntryHandle _handle;
+    private readonly CacheEntryHandle? _handle;
+    private readonly HttpResponseMessage? _upstream;
     private readonly bool _ownsHandle;
     private int _disposed;
+
+    internal RangeStream(LengthLimitedStream stream, HttpResponseMessage upstream, long length, long totalBytes)
+    {
+        Stream = stream;
+        _upstream = upstream;
+        Length = length;
+        TotalBytes = totalBytes;
+    }
 
     /// <summary>
     /// Initializes a new instance of the <see cref="RangeStream"/> class.
@@ -619,7 +629,7 @@ public sealed class RangeStream : IAsyncDisposable, IDisposable
     /// <param name="length">Exposed length, or -1 for "to end".</param>
     /// <param name="totalBytes">Total file size, or -1 when unknown.</param>
     /// <param name="residentEnd">
-    /// Exclusive end offset that is genuinely present on disk. Headers must be clamped to this.
+    /// Exclusive end of bytes already on disk when the response opened.
     /// </param>
     /// <param name="ownsHandle">Whether disposing also disposes the handle.</param>
     public RangeStream(
@@ -657,10 +667,8 @@ public sealed class RangeStream : IAsyncDisposable, IDisposable
     /// Gets the exclusive end offset that is actually resident on disk.
     /// </summary>
     /// <remarks>
-    /// The cache file grows while a response is being served, so "the file is N bytes long" is
-    /// not a promise any single response may make. A caller building <c>Content-Length</c> or
-    /// <c>Content-Range</c> must clamp to this value, or it advertises bytes the stream cannot
-    /// produce — which HTTP/2 answers with RST_STREAM rather than a short body.
+    /// The bounded response can extend the cache or relay the requested interval
+    /// directly from the peer. This snapshot only describes the initial resident bytes.
     /// </remarks>
     public long ResidentEnd { get; }
 
@@ -674,16 +682,31 @@ public sealed class RangeStream : IAsyncDisposable, IDisposable
             return;
         }
 
-        await Stream.DisposeAsync().ConfigureAwait(false);
-
-        if (_handle is not null)
+        try
         {
-            _handle.ReleaseReader();
-            if (_ownsHandle)
+            await Stream.DisposeAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            ReleaseRange();
+            if (_ownsHandle && _handle is not null)
             {
                 await _handle.DisposeAsync().ConfigureAwait(false);
             }
         }
+    }
+
+    private void ReleaseRange()
+    {
+        if (_upstream is not null)
+        {
+            // A relayed range always uses LengthLimitedStream, whose position counts
+            // bytes actually read, even when the player cancelled early.
+            StreamCoordinator.RecordRelayBytes(Stream.Position);
+            _upstream.Dispose();
+        }
+
+        _handle?.ReleaseReader();
     }
 
     /// <summary>
@@ -701,11 +724,13 @@ public sealed class RangeStream : IAsyncDisposable, IDisposable
             return;
         }
 
-        Stream.Dispose();
-
-        if (_handle is not null)
+        try
         {
-            _handle.ReleaseReader();
+            Stream.Dispose();
+        }
+        finally
+        {
+            ReleaseRange();
         }
     }
 }

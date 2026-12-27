@@ -415,6 +415,7 @@ public sealed class CacheStore
                 total_bytes = excluded.total_bytes,
                 verified_at = COALESCE(excluded.verified_at, cache_entry.verified_at),
                 sha256 = COALESCE(excluded.sha256, cache_entry.sha256)
+            WHERE excluded.state <> 'Partial' OR cache_entry.state <> 'Complete'
             """;
         command.Parameters.AddWithValue("$key", cacheKey);
         command.Parameters.AddWithValue("$state", state.ToString());

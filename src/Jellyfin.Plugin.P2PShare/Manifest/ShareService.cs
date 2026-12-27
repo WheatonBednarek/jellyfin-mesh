@@ -2,8 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -127,15 +127,29 @@ public sealed class ShareService
                 continue;
             }
 
-            foreach (var item in EnumerateShareableItems(folder))
+            // One synchronous stat per file over a distant NFS mount can outlast the
+            // reverse proxy timeout. Overlap only the file metadata reads. Keep
+            // Jellyfin's library traversal, metadata services, hashes and output in order.
+            var options = new ParallelOptions { MaxDegreeOfParallelism = 16, CancellationToken = cancellationToken };
+            foreach (var batch in EnumerateShareableItems(folder).Chunk(128))
             {
-                cancellationToken.ThrowIfCancellationRequested();
-
-                var manifestItem = await BuildItemAsync(item, folder.Path, configuration, cancellationToken)
-                    .ConfigureAwait(false);
-
-                if (manifestItem is not null)
+                var files = new FileInfo?[batch.Length];
+                await Parallel.ForEachAsync(Enumerable.Range(0, batch.Length), options, (index, _) =>
                 {
+                    files[index] = ReadFileInfo(batch[index].Path);
+                    return ValueTask.CompletedTask;
+                }).ConfigureAwait(false);
+
+                for (var index = 0; index < batch.Length; index++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (files[index] is not { } file)
+                    {
+                        continue;
+                    }
+
+                    var manifestItem = await BuildItemAsync(batch[index], file, folder.Path, configuration, cancellationToken)
+                        .ConfigureAwait(false);
                     items.Add(manifestItem);
                 }
             }
@@ -143,7 +157,6 @@ public sealed class ShareService
 
         return new ManifestDocument
         {
-            ServerId = Plugin.Instance?.Id.ToString("N", CultureInfo.InvariantCulture) ?? string.Empty,
             GeneratedAtUtc = DateTime.UtcNow,
             Items = items
         };
@@ -218,29 +231,33 @@ public sealed class ShareService
         }
     }
 
-    private async Task<ManifestItem?> BuildItemAsync(
-        BaseItem item,
-        string? libraryRoot,
-        PluginConfiguration configuration,
-        CancellationToken cancellationToken)
+    private FileInfo? ReadFileInfo(string? path)
     {
-        var path = item.Path;
-        if (string.IsNullOrEmpty(path) || !File.Exists(path))
+        if (string.IsNullOrEmpty(path))
         {
             return null;
         }
 
-        FileInfo info;
         try
         {
-            info = new FileInfo(path);
+            var info = new FileInfo(path);
+            return info.Exists ? info : null;
         }
-        catch (IOException ex)
+        catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException or NotSupportedException)
         {
             _logger.LogWarning(ex, "Cannot stat {Path}; skipping from manifest", path);
             return null;
         }
+    }
 
+    private async Task<ManifestItem> BuildItemAsync(
+        BaseItem item,
+        FileInfo info,
+        string? libraryRoot,
+        PluginConfiguration configuration,
+        CancellationToken cancellationToken)
+    {
+        var path = item.Path!;
         var relative = BuildRelativePath(libraryRoot, path);
         var signature = ContentIdentity.ComputeSignature(relative, info.Length, info.LastWriteTimeUtc);
 
@@ -370,6 +387,15 @@ public sealed class ShareService
                     Index = stream.Index,
                     Type = stream.Type.ToString(),
                     Codec = stream.Codec,
+                    Profile = stream.Profile,
+                    Level = stream.Level,
+                    AverageFrameRate = stream.AverageFrameRate,
+                    RealFrameRate = stream.RealFrameRate,
+                    BitDepth = stream.BitDepth,
+                    PixelFormat = stream.PixelFormat,
+                    IsInterlaced = stream.Type == MediaBrowser.Model.Entities.MediaStreamType.Video
+                        ? stream.IsInterlaced : null,
+                    ChannelLayout = stream.ChannelLayout,
                     Language = stream.Language,
                     IsDefault = stream.IsDefault,
                     Width = stream.Width,
@@ -391,6 +417,7 @@ public sealed class ShareService
     private static string ClassifyKind(BaseItem item) => item switch
     {
         MediaBrowser.Controller.Entities.TV.Episode => "Episode",
+        MediaBrowser.Controller.Entities.Audio.Audio => "Audio",
         Video => "Movie",
         _ => "Video"
     };
@@ -613,15 +640,13 @@ public sealed class ShareService
     {
         ArgumentNullException.ThrowIfNull(document);
 
-        var material = new StringBuilder();
-        foreach (var item in document.Items)
-        {
-            material.Append(item.ItemId).Append('|')
-                .Append(item.IdentitySignature).Append('|')
-                .Append(item.SizeBytes).Append('\n');
-        }
-
-        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(material.ToString()));
-        return string.Create(CultureInfo.InvariantCulture, $"\"{Convert.ToHexStringLower(hash)[..32]}\"");
+        // The generation time changes on every request. All item fields, including artwork and
+        // stream metadata, affect the catalogue and must participate in the validator. The prefix
+        // prevents old ID-only validators from falsely matching after an upgrade.
+        using var hash = SHA256.Create();
+        using var stream = new CryptoStream(Stream.Null, hash, CryptoStreamMode.Write);
+        JsonSerializer.Serialize(stream, document.Items);
+        stream.FlushFinalBlock();
+        return string.Create(CultureInfo.InvariantCulture, $"\"v2-{Convert.ToHexStringLower(hash.Hash!)}\"");
     }
 }

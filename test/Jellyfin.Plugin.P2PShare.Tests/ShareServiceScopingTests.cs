@@ -404,6 +404,32 @@ public class ShareServiceScopingTests : IDisposable
         Assert.Empty(PeerAccessValidator.GetGrantedLibraryIds(user));
     }
 
+    /// <summary>Missing files must not shift names or sizes across batch boundaries.</summary>
+    [Fact]
+    public async Task Manifest_PreservesOrderAcrossFileBatchesAndSkipsMissingFiles()
+    {
+        var id = Guid.NewGuid();
+        var fixture = Library(id, "Seed");
+        var children = new List<BaseItem>();
+        for (int i = 0; i < 135; i++)
+        {
+            var video = Item($"Video-{i}", Path.Combine(_root, $"{i}.mkv"));
+            children.Add(video);
+            if (i != 127)
+            {
+                File.WriteAllBytes(video.Path, new byte[i + 1]);
+            }
+        }
+
+        typeof(Folder).GetProperty(nameof(Folder.Children))!.SetValue(fixture.Folder, children);
+        var service = BuildService(new[] { fixture });
+        var doc = await service.BuildAsync(Configuration(id), new[] { id }, CancellationToken.None);
+        var expected = fixture.Folder.GetRecursiveChildren().Where(c => File.Exists(c.Path)).ToList();
+        Assert.Equal(134, doc.Items.Count);
+        Assert.Equal(expected.Select(c => c.Name), doc.Items.Select(i => i.Name));
+        Assert.Equal(expected.Select(c => new FileInfo(c.Path).Length), doc.Items.Select(i => i.SizeBytes));
+    }
+
     // ------------------------------------------------------------------------------ fixtures
 
     /// <summary>
@@ -425,7 +451,7 @@ public class ShareServiceScopingTests : IDisposable
     /// <param name="tag">An image tag to advertise, or null for no artwork.</param>
     /// <returns>The collection folder.</returns>
     /// <remarks>
-    /// A real file is required: <c>BuildItemAsync</c> drops any item whose path does not exist,
+    /// A real file is required: <c>ReadFileInfo</c> skips any item whose path does not exist,
     /// which is deliberate (the manifest only advertises bytes we can actually serve) and would
     /// otherwise make every scoping assertion below vacuous. The folder's <c>Children</c> is set
     /// directly because <c>AddChild</c> needs a wired-up library manager that a unit test has no

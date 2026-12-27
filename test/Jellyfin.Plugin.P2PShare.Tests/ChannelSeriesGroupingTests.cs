@@ -73,6 +73,7 @@ public class ChannelSeriesGroupingTests
         var series = folders.Where(f => f.FolderType == ChannelFolderType.Series).ToList();
 
         Assert.Equal(2, series.Count);
+        Assert.DoesNotContain(folders, f => f.FolderType == ChannelFolderType.Season);
         Assert.Contains(series, s => s.Name == "The Simpsons");
         Assert.Contains(series, s => s.Name == "Futurama");
     }
@@ -83,7 +84,7 @@ public class ChannelSeriesGroupingTests
     [Fact]
     public void Series_GetsOneFolderPerSeason_InOrder()
     {
-        var folders = GroupedFolders(new Dictionary<string, List<StoredManifestItem>>
+        var folders = SeasonFolders(new Dictionary<string, List<StoredManifestItem>>
         {
             ["The Simpsons"] = new()
             {
@@ -151,7 +152,7 @@ public class ChannelSeriesGroupingTests
     [Fact]
     public void SeasonId_IsParseableByTheDrillDown()
     {
-        var folders = GroupedFolders(new Dictionary<string, List<StoredManifestItem>>
+        var folders = SeasonFolders(new Dictionary<string, List<StoredManifestItem>>
         {
             ["The Simpsons"] = new() { Entry("The Simpsons", 3, 1) }
         }).ToList();
@@ -173,7 +174,7 @@ public class ChannelSeriesGroupingTests
     [Fact]
     public void SeriesNameWithColon_StillParses()
     {
-        var folders = GroupedFolders(new Dictionary<string, List<StoredManifestItem>>
+        var folders = SeasonFolders(new Dictionary<string, List<StoredManifestItem>>
         {
             ["Star Trek: TNG"] = new() { Entry("Star Trek: TNG", 2, 1) }
         }).ToList();
@@ -295,6 +296,14 @@ public class ChannelSeriesGroupingTests
             ?? throw new InvalidOperationException("BuildSeriesFolders not found; update this test if it was renamed.");
 
         return (IEnumerable<ChannelItemInfo>)method.Invoke(channel, new object[] { bySeries })!;
+    }
+
+    private static IEnumerable<ChannelItemInfo> SeasonFolders(Dictionary<string, List<StoredManifestItem>> bySeries)
+    {
+        var channel = (PeerChannel)System.Runtime.CompilerServices.RuntimeHelpers
+            .GetUninitializedObject(typeof(PeerChannel));
+        var (name, episodes) = bySeries.Single();
+        return channel.BuildSeasonFolders(name, episodes);
     }
 
     private static StoredManifestItem Entry(string series, int season, int episode) => new()

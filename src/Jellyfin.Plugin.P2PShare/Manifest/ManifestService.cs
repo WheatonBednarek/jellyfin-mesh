@@ -119,6 +119,7 @@ public sealed class ManifestService
         if (string.IsNullOrWhiteSpace(peer.BaseUrl))
         {
             _logger.LogWarning("Peer {Peer} has no base URL configured", Describe(peer));
+            await _cache.MarkUnreachableAsync(peerId, "no base URL configured").ConfigureAwait(false);
             return false;
         }
 
@@ -152,6 +153,12 @@ public sealed class ManifestService
 
         if (response.StatusCode == HttpStatusCode.NotModified)
         {
+            if (string.IsNullOrEmpty(storedEtag))
+            {
+                await _cache.MarkUnreachableAsync(peerId, "unexpected HTTP 304").ConfigureAwait(false);
+                return false;
+            }
+
             // Unchanged: refresh the liveness row so the peer is not reported as unreachable just
             // because it had nothing new to say.
             _logger.LogDebug("Peer {Peer} manifest is unchanged", Describe(peer));

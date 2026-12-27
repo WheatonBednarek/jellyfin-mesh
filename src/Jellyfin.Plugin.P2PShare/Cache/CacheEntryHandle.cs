@@ -32,6 +32,11 @@ public sealed class CacheEntryHandle : IAsyncDisposable
     // A single writer task at a time. Extra requests for the same interval await it rather
     // than issuing duplicate upstream fetches.
     private Task? _inFlightFill;
+    private long _inFlightTarget;
+
+    // Signalled after each flushed append so a reader need not wait for the entire fill.
+    private readonly object _progressLock = new();
+    private TaskCompletionSource<bool> _progress = NewProgressSignal();
 
     // Readers currently holding the file open. Eviction must not run while this is non-zero.
     private int _activeReaders;
@@ -120,33 +125,24 @@ public sealed class CacheEntryHandle : IAsyncDisposable
     {
         ArgumentException.ThrowIfNullOrEmpty(finalPath);
 
-        var previous = Volatile.Read(ref _currentPath);
-        if (string.Equals(previous, finalPath, StringComparison.Ordinal))
-        {
-            return;
-        }
-
-        Volatile.Write(ref _currentPath, finalPath);
-
-        // The writer stream, if it was ever opened, still refers to the OLD name. Close it so a
-        // later append reopens at the promoted path rather than writing to a file that no longer
-        // exists. The data is already on disk and verified, so nothing is lost by dropping it.
+        _gate.Wait();
         try
         {
-            _gate.Wait();
-            try
+            if (string.Equals(CurrentPath, finalPath, StringComparison.Ordinal))
             {
-                _file?.Dispose();
-                _file = null;
+                return;
             }
-            finally
-            {
-                _gate.Release();
-            }
+
+            Volatile.Write(ref _currentPath, finalPath);
+
+            // The writer still refers to the old name. Reopen it at the promoted path if
+            // it is ever needed again. The gate also protects readers opening a path.
+            _file?.Dispose();
+            _file = null;
         }
-        catch (ObjectDisposedException)
+        finally
         {
-            // Already torn down; nothing to reopen.
+            _gate.Release();
         }
     }
 
@@ -327,31 +323,26 @@ public sealed class CacheEntryHandle : IAsyncDisposable
     public async Task<FileStream> OpenReadAsync(CancellationToken cancellationToken)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        string pathToOpen;
         try
         {
             GetOrCreateWriter();
 
-            // Capture the path under the gate. Promotion renames the file, and the read below
-            // must use the name that exists NOW: reading a promoted entry through the stale .part
-            // name threw FileNotFoundException for content that was complete and verified.
-            pathToOpen = CurrentPath;
+            // Open while holding the same gate used by path updates. Register only after the
+            // constructor succeeds, so a failed open cannot pin this entry against eviction.
+            var stream = new FileStream(
+                CurrentPath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 64 * 1024,
+                FileOptions.Asynchronous);
             Interlocked.Increment(ref _activeReaders);
+            return stream;
         }
         finally
         {
             _gate.Release();
         }
-
-        // A separate handle per reader keeps each reader's Position independent; the shared
-        // FileStream above is only used by the writer.
-        return new FileStream(
-            pathToOpen,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete,
-            bufferSize: 64 * 1024,
-            FileOptions.Asynchronous);
     }
 
     /// <summary>
@@ -381,16 +372,14 @@ public sealed class CacheEntryHandle : IAsyncDisposable
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-
-            // Fast path: already have it. Uses the tracked extent, not the OS file length:
-            // writes are buffered by FileStream, so the on-disk size lags behind what has
-            // actually been appended.
             if (TrackedExtent >= requiredEnd)
             {
                 return;
             }
 
             Task fill;
+            long fillTarget;
+            bool ownsFill;
             await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
@@ -399,82 +388,90 @@ public sealed class CacheEntryHandle : IAsyncDisposable
                     return;
                 }
 
-                // Coalesce: if a fill is already running, await it rather than starting a
-                // second appender, then re-check on the next iteration.
-                if (_inFlightFill is { IsCompleted: false })
+                // A fill belongs to its initiating request. Other readers can stop waiting
+                // independently, but must never start another writer until it actually ends.
+                ownsFill = _inFlightFill is not { IsCompleted: false };
+                if (ownsFill)
                 {
-                    fill = _inFlightFill;
+                    _inFlightTarget = requiredEnd;
+                    _inFlightFill = FillAsync(TrackedExtent, requiredEnd, fetch, cancellationToken);
                 }
-                else
-                {
-                    var from = TrackedExtent;
-                    _inFlightFill = FillAsync(from, requiredEnd, fetch, cancellationToken);
-                    fill = _inFlightFill;
-                }
+
+                fill = _inFlightFill!;
+                fillTarget = _inFlightTarget;
             }
             finally
             {
                 _gate.Release();
             }
 
-            var before = TrackedExtent;
-
-            // Await outside the gate so other readers can enter.
-            try
+            // A writer must finish its fetch (and observe failures) before handing off to
+            // read-ahead. Only readers of a shorter interval should race the append signal.
+            if (ownsFill)
             {
                 await fill.ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception)
-            {
-                // The failed fill is cleared so the next attempt can retry; the caller sees
-                // the failure via the loop's progress check.
-                await _gate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-                try
+                if (TrackedExtent < requiredEnd)
                 {
-                    _inFlightFill = null;
-                }
-                finally
-                {
-                    _gate.Release();
-                }
-
-                throw;
-            }
-
-            // Termination guard. Without this, a fetch that makes no progress (a peer that has
-            // gone away, or one that keeps answering with zero bytes) leaves the extent
-            // unchanged and this loop spins forever. Fail with a clear signal instead — an
-            // unreachable peer must fail fast, never hang the player (design-decisions §7).
-            if (TrackedExtent <= before)
-            {
-                var stalledAt = TrackedExtent;
-                await _gate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-                try
-                {
-                    _inFlightFill = null;
-                }
-                finally
-                {
-                    _gate.Release();
-                }
-
-                if (stalledAt < requiredEnd)
-                {
-                    throw new IOException(
-                        string.Create(
-                            System.Globalization.CultureInfo.InvariantCulture,
-                            $"Peer stopped supplying data for '{CacheKey}' at offset {stalledAt} "
-                            + $"while {requiredEnd} bytes were required."));
+                    throw new IOException($"Peer stopped at offset {TrackedExtent} before {requiredEnd}.");
                 }
 
                 return;
             }
+
+            while (true)
+            {
+                Task progress;
+                lock (_progressLock)
+                {
+                    // Read the extent and capture the signal together: an append between these
+                    // operations would otherwise leave this waiter asleep until another append.
+                    if (TrackedExtent >= requiredEnd)
+                    {
+                        return;
+                    }
+
+                    progress = _progress.Task;
+                }
+
+                await Task.WhenAny(fill, progress).WaitAsync(cancellationToken).ConfigureAwait(false);
+                if (!fill.IsCompleted)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    await fill.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    // Its owner left. The writer has stopped, so this reader can resume the
+                    // contiguous fill from the flushed extent with its own cancellation token.
+                    break;
+                }
+
+                if (TrackedExtent >= requiredEnd)
+                {
+                    return;
+                }
+
+                if (TrackedExtent >= fillTarget)
+                {
+                    // This writer fulfilled its own shorter request. Continue from its end.
+                    break;
+                }
+
+                throw new IOException(
+                    string.Create(
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        $"Peer stopped supplying data for '{CacheKey}' at offset {TrackedExtent} "
+                        + $"while {fillTarget} bytes were required."));
+            }
         }
     }
+
+    private static TaskCompletionSource<bool> NewProgressSignal()
+        => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     /// <summary>
     /// Appends bytes at the current high-water mark.
@@ -507,7 +504,13 @@ public sealed class CacheEntryHandle : IAsyncDisposable
             // Keep the tracked extent in step with what is actually on disk. Readers and the
             // staleness check below depend on this, and re-stat-ing the file per chunk is both
             // slower and racier than maintaining it here under the write gate.
-            _extent += count;
+            lock (_progressLock)
+            {
+                Volatile.Write(ref _extent, _extent + count);
+                var previous = _progress;
+                _progress = NewProgressSignal();
+                previous.TrySetResult(true);
+            }
 
             // Flush to the OS, but WITHOUT forcing a synchronous disk write.
             //

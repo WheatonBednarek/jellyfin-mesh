@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Text.Json;
 using Jellyfin.Plugin.P2PShare.Manifest;
 using MediaBrowser.Model.Entities;
 using Xunit;
@@ -54,6 +55,20 @@ public class MediaStreamAdvertisingTests
         Assert.False(stream.IsExternal);
     }
 
+    [Theory]
+    [InlineData("DVDSUB", "DVDSUB")]
+    [InlineData("dvd_subtitle", "dvdsub")]
+    [InlineData("hdmv_pgs_subtitle", "pgssub")]
+    [InlineData("pgssub", "pgssub")]
+    public void EmbeddedBitmapSubtitlesKeepTheirCodecWithoutTextExtraction(string codec, string expected)
+    {
+        var stream = ToMediaStream(new ManifestStream { Type = "Subtitle", Codec = codec, Index = 2 });
+        Assert.Equal(expected, stream.Codec);
+        Assert.False(stream.IsTextSubtitleStream);
+        Assert.False(stream.IsExternal);
+        Assert.False(stream.SupportsExternalStream);
+    }
+
     /// <summary>
     /// Video and audio streams keep their real codec.
     /// </summary>
@@ -87,6 +102,59 @@ public class MediaStreamAdvertisingTests
         var stream = ToMediaStream(new ManifestStream { Index = 7, Type = "Audio", Codec = "aac" });
 
         Assert.Equal(7, stream.Index);
+    }
+
+    [Fact]
+    public void StreamMetadata_SurvivesWireAndReachesJellyfin()
+    {
+        var source = new ManifestStream
+        {
+            Index = 7,
+            Type = "Video",
+            Codec = "hevc",
+            Profile = "Main 10",
+            Level = 153,
+            AverageFrameRate = 23.976f,
+            RealFrameRate = 24f,
+            BitDepth = 10,
+            PixelFormat = "yuv420p10le",
+            IsInterlaced = true,
+            BitRate = 8000000
+        };
+
+        var json = JsonSerializer.Serialize(source);
+        var stream = ToMediaStream(JsonSerializer.Deserialize<ManifestStream>(json)!);
+        Assert.Equal(7, stream.Index);
+        Assert.Equal("Main 10", stream.Profile);
+        Assert.Equal(153, stream.Level);
+        Assert.Equal(23.976f, stream.AverageFrameRate);
+        Assert.Equal(24f, stream.RealFrameRate);
+        Assert.Equal(10, stream.BitDepth);
+        Assert.Equal("yuv420p10le", stream.PixelFormat);
+        Assert.True(stream.IsInterlaced);
+        Assert.Equal(8000000, stream.BitRate);
+        var audio = ToMediaStream(JsonSerializer.Deserialize<ManifestStream>(
+            JsonSerializer.Serialize(new ManifestStream { Index = 9, Type = "Audio", ChannelLayout = "5.1" }))!);
+        Assert.Equal(9, audio.Index);
+        Assert.Equal("5.1", audio.ChannelLayout);
+    }
+
+    [Fact]
+    public void LegacyStream_MissingOptionalMetadataKeepsUnknownValues()
+    {
+        const string json = """{"Index":5,"Type":"Video","Codec":"h264"}""";
+        var manifest = JsonSerializer.Deserialize<ManifestStream>(json)!;
+        Assert.Null(manifest.IsInterlaced);
+        var stream = ToMediaStream(manifest);
+        Assert.Equal(5, stream.Index);
+        Assert.Null(stream.Profile);
+        Assert.Null(stream.Level);
+        Assert.Null(stream.AverageFrameRate);
+        Assert.Null(stream.RealFrameRate);
+        Assert.Null(stream.BitDepth);
+        Assert.Null(stream.PixelFormat);
+        Assert.Null(stream.ChannelLayout);
+        Assert.False(stream.IsInterlaced);
     }
 
     /// <summary>

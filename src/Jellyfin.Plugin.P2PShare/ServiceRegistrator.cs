@@ -10,6 +10,7 @@ using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Channels;
 using MediaBrowser.Controller.Plugins;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Jellyfin.Plugin.P2PShare;
@@ -97,6 +98,9 @@ public class ServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<PeerChannel>();
         serviceCollection.AddSingleton<IChannel>(sp => sp.GetRequiredService<PeerChannel>());
         serviceCollection.AddSingleton<IRequiresMediaInfoCallback>(sp => sp.GetRequiredService<PeerChannel>());
+
+        serviceCollection.AddSingleton<SharedQualityFilter>();
+        serviceCollection.Configure<MvcOptions>(options => options.Filters.AddService<SharedQualityFilter>());
 
         // Background work.
         serviceCollection.AddHostedService<PlaybackStopWatcher>();
