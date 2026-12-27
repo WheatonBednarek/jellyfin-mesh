@@ -9,7 +9,7 @@
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <AssemblyName>Jellyfin.Plugin.P2PShare</AssemblyName>
     <RootNamespace>Jellyfin.Plugin.P2PShare</RootNamespace>
-    <Version>0.1.0.0</Version>
+    <Version>0.2.0.0</Version>
     <!--
       Jellyfin loads the plugin into its own process and already provides every server assembly,
       so Jellyfin.* references must never be copied locally. Third-party dependencies that the
