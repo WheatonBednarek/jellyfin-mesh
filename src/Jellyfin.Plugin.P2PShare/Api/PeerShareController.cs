@@ -83,6 +83,7 @@ public class PeerShareController : ControllerBase
         var document = await _shareService.BuildAsync(Configuration, ResolveGrantedLibraryIds(), cancellationToken)
             .ConfigureAwait(false);
         document.ServerId = _validator.LocalServerId;
+        Response.Headers[PeerSavePolicy.Header] = CallerLimit()?.AllowSaves == false ? "false" : "true";
         if (ApplyManifestValidator(HttpContext, document))
         {
             return StatusCode(StatusCodes.Status304NotModified);
@@ -90,6 +91,15 @@ public class PeerShareController : ControllerBase
 
         return document;
     }
+
+    private PeerLimit? CallerLimit()
+    {
+        var userId = _validator.ResolveUser(User)?.Id;
+        return Configuration.Share.PeerLimits?.FirstOrDefault(l => l.UserId == userId);
+    }
+
+    private static int Effective(int server, int peer) =>
+        server <= 0 ? Math.Max(0, peer) : peer <= 0 ? server : Math.Min(server, peer);
 
     // Only compare after authorization and library scoping. The timestamp can change
     // without any catalogue change, so the HTTP validator uses weak comparison.
@@ -151,12 +161,19 @@ public class PeerShareController : ControllerBase
 
         var enabled = PeerAccessValidator.IsSharingEnabled(Configuration);
 
+        var limits = CallerLimit();
+        var share = Configuration.Share;
+        var rate = Effective(share.MaxUploadMbps, limits?.MaxMbps ?? 0);
         return new ShareInfoResponse
         {
             PluginVersion = typeof(Plugin).Assembly.GetName().Version?.ToString() ?? "0.1.0",
             SharingEnabled = enabled,
-            SharedLibraryCount = Configuration.Share.LibraryIds.Count,
-            MaxConcurrentUploads = PeerAccessValidator.GetMaxConcurrentUploads(Configuration),
+            SharedLibraryCount = ResolveGrantedLibraryIds().Count,
+            MaxConcurrentUploads = Effective(PeerAccessValidator.GetMaxConcurrentUploads(Configuration), limits?.MaxConcurrentUploads ?? 0),
+            AllowSaves = limits?.AllowSaves ?? true,
+            MaxUploadMbps = rate,
+            MaxSaveMbps = Effective(rate, Effective(share.MaxSaveMbps, limits?.MaxSaveMbps ?? 0)),
+            MaxSyncMbps = Effective(rate, Effective(share.MaxSyncMbps, limits?.MaxSyncMbps ?? 0)),
             Message = enabled
                 ? "Sharing is enabled."
                 : "Sharing is disabled on this server, or no library has been granted."
@@ -169,6 +186,15 @@ public class PeerShareController : ControllerBase
 /// </summary>
 public class ShareInfoResponse
 {
+    /// <summary>Gets the owner's permission for explicit saves.</summary>
+    public bool AllowSaves { get; init; }
+    /// <summary>Gets the effective total ceiling in Mbps, zero for unlimited.</summary>
+    public int MaxUploadMbps { get; init; }
+    /// <summary>Gets the effective save ceiling in Mbps, zero for unlimited.</summary>
+    public int MaxSaveMbps { get; init; }
+    /// <summary>Gets the effective sync ceiling in Mbps, zero for unlimited.</summary>
+    public int MaxSyncMbps { get; init; }
+
     /// <summary>Gets or sets the plugin version.</summary>
     public string PluginVersion { get; set; } = string.Empty;
 

@@ -59,10 +59,13 @@ public class PeerConfig
     /// </summary>
     public bool Enabled { get; set; } = true;
 
+    /// <summary>Gets or sets the last save policy advertised by the owner.</summary>
+    public bool OwnerAllowsSaves { get; set; } = true;
+
     /// <summary>
     /// Gets or sets a value indicating whether completed watches auto-import (design-decisions §5.3).
     /// </summary>
-    public bool AutoImport { get; set; } = true;
+    public bool AutoImport { get; set; }
 
     /// <summary>
     /// Gets or sets the maximum number of bytes we will auto-import from this peer.

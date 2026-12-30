@@ -185,6 +185,7 @@ public sealed class ManifestService
                 return false;
             }
 
+            PeerSavePolicy.Observe(peer, response, _logger);
             // Unchanged: refresh the liveness row so the peer is not reported as unreachable just
             // because it had nothing new to say.
             _logger.LogDebug("Peer {Peer} manifest is unchanged", Describe(peer));
@@ -227,6 +228,8 @@ public sealed class ManifestService
     {
         if (!response.IsSuccessStatusCode)
         {
+            if (response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.Unauthorized)
+                PeerSavePolicy.Observe(peer, response, _logger);
             var message = string.Create(
                 System.Globalization.CultureInfo.InvariantCulture,
                 $"HTTP {(int)response.StatusCode}");
@@ -252,6 +255,7 @@ public sealed class ManifestService
             return false;
         }
 
+        PeerSavePolicy.Observe(peer, response, _logger);
         await _cache.ReplacePeerManifestAsync(peerId, document, cancellationToken).ConfigureAwait(false);
         return true;
     }

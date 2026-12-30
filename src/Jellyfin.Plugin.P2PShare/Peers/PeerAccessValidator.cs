@@ -130,6 +130,12 @@ public sealed class PeerAccessValidator
             return false;
         }
 
+        if (jellyfinUser.HasPermission(PermissionKind.IsDisabled))
+        {
+            reason = "This peer account has been disabled.";
+            return false;
+        }
+
         // An administrator account is never a peer account; the peer grant is deliberately
         // narrow, and honouring an admin token here would widen the boundary for no reason.
         if (jellyfinUser.HasPermission(PermissionKind.IsAdministrator))

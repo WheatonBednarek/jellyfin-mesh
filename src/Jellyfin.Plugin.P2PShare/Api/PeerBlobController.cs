@@ -93,6 +93,18 @@ public class PeerBlobController : ControllerBase
             return StatusCode(StatusCodes.Status403Forbidden, reason);
         }
 
+        var peerUser = _validator.ResolveUser(User);
+        if (peerUser is null || peerUser.Id == Guid.Empty)
+        {
+            return StatusCode(StatusCodes.Status403Forbidden, "No usable user identity.");
+        }
+
+        var isSave = string.Equals(Request.Headers["X-Mesh-Action"].ToString(), "save", StringComparison.OrdinalIgnoreCase);
+        if (isSave && !_uploadLimiter.AllowsSave(peerUser.Id))
+        {
+            return StatusCode(StatusCodes.Status403Forbidden, "Saves are disabled for this peer.");
+        }
+
         if (!PeerAccessValidator.IsSharingEnabled(Configuration))
         {
             return StatusCode(StatusCodes.Status403Forbidden, "Sharing is not enabled on this server.");
@@ -112,7 +124,7 @@ public class PeerBlobController : ControllerBase
         // Defence in depth. Jellyfin already enforces UserPolicy.EnabledFolders server-side
         // (design-decisions §3.5), but a plugin route that bypasses that check on a guessable id would be
         // a disclosure bug, so verify the item is genuinely inside a shared library.
-        if (!IsInSharedLibrary(item))
+        if (!IsInSharedLibrary(item, peerUser))
         {
             _logger.LogWarning("Peer requested item {ItemId} outside the shared libraries; refusing", itemId);
             return StatusCode(StatusCodes.Status403Forbidden, "That item is not shared.");
@@ -129,23 +141,31 @@ public class PeerBlobController : ControllerBase
             contentType = "application/octet-stream";
         }
 
-        // Hold an upload slot for the whole response, not just this action. The action returns as
-        // soon as it hands ASP.NET a FileResult, so releasing here would let the ceiling be
-        // exceeded by any number of concurrent streams; registering the lease for disposal ties
-        // the slot to the response lifetime.
-        var lease = await _uploadLimiter.AcquireAsync(Configuration, cancellationToken).ConfigureAwait(false);
+        // HEAD transfers no media and does not occupy an upload slot.
+        if (HttpMethods.IsHead(Request.Method))
+        {
+            return new PhysicalFileResult(path, contentType) { EnableRangeProcessing = true };
+        }
+
+        // The lease belongs to the response, not the action, which returns before streaming.
+        var lease = await _uploadLimiter.AcquireAsync(peerUser.Id, cancellationToken).ConfigureAwait(false);
         Response.RegisterForDispose(lease);
 
-        // A real, complete file: PhysicalFileResult computes ranges against the on-disk length,
-        // which is exactly correct here (design-decisions §3.2 — the growing-file caveat applies to the
-        // *cache proxy*, not to a finished source file).
-        return new PhysicalFileResult(path, contentType) { EnableRangeProcessing = true };
+        // A request may have waited while access or the save policy changed.
+        if (!PeerAccessValidator.IsSharingEnabled(Configuration)
+            || !_validator.IsAuthorizedPeer(User, Configuration, out _)
+            || _validator.ResolveUser(User) is not { } current || !IsInSharedLibrary(item, current)
+            || (isSave && !_uploadLimiter.AllowsSave(current.Id))) return Forbid();
+        var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 8192, useAsync: true);
+        var paced = new PacedReadStream(file, _uploadLimiter, peerUser.Id, isSave);
+        return new FileStreamResult(paced, contentType) { EnableRangeProcessing = true };
     }
 
     /// <summary>
     /// Determines whether an item lives inside one of the shared libraries.
     /// </summary>
     /// <param name="item">The item to test.</param>
+    /// <param name="user">The authenticated peer user.</param>
     /// <returns>True when the item is shareable.</returns>
     /// <remarks>
     /// <para>
@@ -162,9 +182,10 @@ public class PeerBlobController : ControllerBase
     /// The path prefix is kept as a secondary signal for items with no collection folder.
     /// </para>
     /// </remarks>
-    private bool IsInSharedLibrary(MediaBrowser.Controller.Entities.BaseItem item)
+    private bool IsInSharedLibrary(MediaBrowser.Controller.Entities.BaseItem item, Jellyfin.Database.Implementations.Entities.User user)
     {
-        var shared = Configuration.Share.LibraryIds;
+        var granted = PeerAccessValidator.GetGrantedLibraryIds(user);
+        var shared = Configuration.Share.LibraryIds.Intersect(granted).ToList();
         if (shared.Count == 0)
         {
             return false;

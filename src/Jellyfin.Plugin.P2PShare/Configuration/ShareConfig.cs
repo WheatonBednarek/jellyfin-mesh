@@ -28,6 +28,18 @@ public class ShareConfig
     /// </summary>
     public int MaxConcurrentUploads { get; set; } = 4;
 
+    /// <summary>Gets or sets the shared maximum upload rate in decimal Mbps; zero is unlimited.</summary>
+    public int MaxUploadMbps { get; set; }
+
+    /// <summary>Gets or sets the shared maximum rate for marked saves in decimal Mbps; zero is unlimited.</summary>
+    public int MaxSaveMbps { get; set; }
+
+    /// <summary>Gets or sets the shared maximum rate for metadata and artwork in decimal Mbps; zero is unlimited.</summary>
+    public int MaxSyncMbps { get; set; }
+
+    /// <summary>Gets or sets per-user upload policies.</summary>
+    public List<PeerLimit> PeerLimits { get; set; } = new();
+
     /// <summary>
     /// Gets or sets a value indicating whether the content-hash is computed eagerly.
     /// </summary>
@@ -37,4 +49,26 @@ public class ShareConfig
     /// sha256 is computed lazily the first time a peer actually requests the bytes.
     /// </remarks>
     public bool ComputeHashEagerly { get; set; }
+}
+
+/// <summary>Upload policy for an authenticated peer user.</summary>
+public class PeerLimit
+{
+    /// <summary>Gets or sets the Jellyfin user id.</summary>
+    public Guid UserId { get; set; }
+
+    /// <summary>Gets or sets the user's shared rate in decimal Mbps; zero is unlimited.</summary>
+    public int MaxMbps { get; set; }
+
+    /// <summary>Gets or sets a ceiling on this user's explicit saves, in Mbps.</summary>
+    public int MaxSaveMbps { get; set; }
+
+    /// <summary>Gets or sets a ceiling on this user's catalog and art traffic, in Mbps.</summary>
+    public int MaxSyncMbps { get; set; }
+
+    /// <summary>Gets or sets the user's maximum concurrent uploads; zero inherits the global limit.</summary>
+    public int MaxConcurrentUploads { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether explicitly marked saves are allowed.</summary>
+    public bool AllowSaves { get; set; } = true;
 }

@@ -85,6 +85,8 @@ public class ServiceRegistrator : IPluginServiceRegistrator
 
         // Import layer.
         serviceCollection.AddSingleton<ManualSave>();
+        serviceCollection.AddSingleton<PeerTrafficFilter>();
+        serviceCollection.Configure<MvcOptions>(options => options.Filters.AddService<PeerTrafficFilter>());
         serviceCollection.AddSingleton<ImportPlanner>();
         serviceCollection.AddSingleton<ImportService>();
 
