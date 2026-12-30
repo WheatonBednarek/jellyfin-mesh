@@ -25,9 +25,8 @@
             </div>
 
             <p class="fieldDescription">
-                Share media between independent Jellyfin instances. Remote items appear in
-                &ldquo;My Media&rdquo; named after the peer; playing one downloads from that peer
-                while streaming, and the finished file is cached locally.
+                Browse a peer’s library from your own Jellyfin account. Video downloads start when you
+                press play. Completed files stay in the local cache.
             </p>
 
             <form id="p2pShareForm">
@@ -41,12 +40,21 @@
                         accepted.
                     </p>
 
+                    <label class="checkboxContainer">
+                        <input type="checkbox" id="nativeLibraries" is="emby-checkbox" />
+                        <span>Show shared movies and shows in standard Jellyfin libraries</span>
+                    </label>
+                    <p class="fieldDescription">
+                        Sync creates Shared Movies and Shared Shows for search, Continue Watching and TV apps.
+                        Users with access to all libraries will see them. Other media stays in Shared.
+                        Turn this off and sync to remove the generated entries.
+                    </p>
                     <div id="peersList"></div>
                     <button is="emby-button" type="button" id="syncPeersButton" class="raised">
                         <span>Sync now</span>
                     </button>
                     <div id="syncMessage" class="fieldDescription" role="status" aria-live="polite"></div>
-                    <p class="fieldDescription">Sync uses saved peer settings. Save changes before syncing.</p>
+                    <p class="fieldDescription">Sync now uses saved settings. Use Save and sync below to apply changes.</p>
 
                     <button is="emby-button" type="button" id="addPeerButton"
                             class="raised block">
@@ -86,8 +94,7 @@
                         <label class="inputLabel" for="cachePath">Cache folder</label>
                         <input type="text" id="cachePath" is="emby-input" />
                         <div class="fieldDescription">
-                            Where downloaded media is stored. Leave blank to use the plugin's own
-                            data folder.
+                            Leave blank to use Jellyfin’s cache folder.
                         </div>
                     </div>
 
@@ -110,9 +117,8 @@
                 <div class="verticalSection">
                     <h3 class="sectionTitle">Import into a library</h3>
                     <p class="fieldDescription">
-                        When a download completes, it can be hardlinked into a real library so it
-                        becomes a normal item. Hardlinking costs no extra space and leaves the
-                        cached copy working.
+                        To keep completed files permanently, choose local library folders below.
+                        Leave both paths blank to use only the cache.
                     </p>
 
                     <label class="checkboxContainer">
@@ -142,7 +148,7 @@
 
                 <div>
                     <button is="emby-button" type="submit" class="raised button-submit block">
-                        <span>Save</span>
+                        <span>Save and sync</span>
                     </button>
                 </div>
             </form>
@@ -192,8 +198,7 @@
                     '<div class="inputContainer">' +
                     '  <label class="inputLabel">Name shown to you</label>' +
                     '  <input type="text" is="emby-input" data-field="name" />' +
-                    '  <div class="fieldDescription">Rendered as &ldquo;&lt;name&gt;\'s Library&rdquo;. ' +
-                    '    Example: <code>Alice</code>.</div>' +
+                    '  <div class="fieldDescription">Use a name you will recognize when checking sync results.</div>' +
                     '</div>' +
                     '<div class="inputContainer">' +
                     '  <label class="inputLabel">Base URL</label>' +
@@ -201,10 +206,8 @@
                     '         placeholder="https://alice.example:8920" />' +
                     '</div>' +
                     '<div class="inputContainer">' +
-                    '  <label class="inputLabel">Peer server ID</label>' +
-                    '  <input type="text" is="emby-input" data-field="serverId" />' +
-                    '  <div class="fieldDescription">The peer\'s Dashboard &rarr; Server ID. Used ' +
-                    '    to keep this instance\'s session distinct from other peers\'.</div>' +
+                    '  <label class="inputLabel">Server ID (optional)</label>' +
+                    '  <input type="text" is="emby-input" data-field="serverId" placeholder="Detected on first sign-in" />' +
                     '</div>' +
                     '<div class="inputContainer">' +
                     '  <label class="inputLabel">Username</label>' +
@@ -253,6 +256,7 @@
                     var nextOrigin = peerOrigin(this.value);
                     if (wrapper.savedPeer.BaseUrl && nextOrigin !== lastOrigin) {
                         lastOrigin = nextOrigin;
+                        wrapper.querySelector('[data-field="serverId"]').value = '';
                         wrapper.querySelector('[data-field="username"]').value = '';
                         wrapper.querySelector('[data-field="password"]').value = '';
                         wrapper.credentialEdits = { username: false, password: false };
@@ -372,9 +376,14 @@
                     container.innerHTML = '';
                     var granted = config.Share && config.Share.LibraryIds ? config.Share.LibraryIds : [];
 
-                    if (!folders || folders.length === 0) {
+                    folders = (folders || []).filter(function (folder) {
+                        return !(folder.Locations || []).some(function (path) {
+                            return /\/P2PShare\/libraries\/(movies|shows)\/?$/.test(path);
+                        });
+                    });
+                    if (folders.length === 0) {
                         container.innerHTML =
-                            '<div class="fieldDescription">No libraries exist yet.</div>';
+                            '<div class="fieldDescription">No local libraries to share yet.</div>';
                         return;
                     }
 
@@ -429,6 +438,7 @@
                         list.appendChild(renderPeer(peer, index));
                     });
 
+                    document.querySelector('#nativeLibraries').checked = !!config.EnableNativeLibraries;
                     document.querySelector('#shareEnabled').checked = !!config.Share.Enabled;
                     document.querySelector('#maxUploads').value = config.Share.MaxConcurrentUploads || 4;
                     document.querySelector('#cachePath').value = config.CachePath || '';
@@ -468,9 +478,12 @@
                 return apiClient().getPluginConfiguration(pluginId).then(function (config) {
                     var savedNodes = Array.from(document.querySelectorAll('#peersList .p2pPeer'));
                     config.Peers = readPeers(config.Peers || []);
+                    config.EnableNativeLibraries = document.querySelector('#nativeLibraries').checked;
                     config.Share = config.Share || {};
                     config.Share.Enabled = document.querySelector('#shareEnabled').checked;
-                    config.Share.LibraryIds = readLibraryIds();
+                    if (document.querySelector('#libraryList input[data-library-id]')) {
+                        config.Share.LibraryIds = readLibraryIds();
+                    }
                     config.Share.MaxConcurrentUploads =
                         parseInt(document.querySelector('#maxUploads').value, 10) || 4;
                     config.CachePath = document.querySelector('#cachePath').value;
@@ -492,7 +505,7 @@
                             node.savedIndex = index;
                         });
                         showMessage('Saved.', false);
-                        loadPeerStatus();
+                        return syncPeers();
                     });
                 }).catch(function () {
                     showMessage('Could not save the configuration.', true);
@@ -504,6 +517,11 @@
                     document.querySelectorAll('#peersList .p2pPeer').forEach(function (node) {
                         var status = rows[node.savedIndex];
                         if (node.savedIndex === null || !status) { return; }
+                        var idField = node.querySelector('[data-field="serverId"]');
+                        if (!idField.value && !node.savedPeer.ServerId && /^[a-f0-9]{32}$/i.test(status.ServerId)) {
+                            idField.value = status.ServerId;
+                            node.savedPeer.ServerId = status.ServerId;
+                        }
                         var count = status.ItemCount;
                         var date = status.LastSyncUtc ? new Date(status.LastSyncUtc) : null;
                         var lastSync = date && !isNaN(date.getTime()) ? date.toLocaleString() : 'unknown';
@@ -528,9 +546,10 @@
                 var button = document.querySelector('#syncPeersButton');
                 var message = document.querySelector('#syncMessage');
                 button.disabled = true;
+                document.querySelector('#p2pShareForm button[type="submit"]').disabled = true;
                 button.querySelector('span').textContent = 'Syncing…';
                 message.textContent = 'Syncing saved peers…';
-                apiClient().ajax({
+                return apiClient().ajax({
                     type: 'POST',
                     url: apiClient().getUrl('P2PShare/Sync'),
                     dataType: 'json'
@@ -545,11 +564,15 @@
                                 : peer.Message);
                         }).join(' ');
                     }
+                    if (result.Libraries) { message.textContent += ' ' + result.Libraries; }
+                    showMessage(message.textContent, peers.some(function (peer) { return !peer.Success; }));
                     return loadPeerStatus(peers);
                 }).catch(function () {
                     message.textContent = 'Sync could not be completed. Check the server log and try again.';
+                    showMessage(message.textContent, true);
                 }).then(function () {
                     button.disabled = false;
+                    document.querySelector('#p2pShareForm button[type="submit"]').disabled = false;
                     button.querySelector('span').textContent = 'Sync now';
                 });
             }
@@ -559,7 +582,7 @@
 
             document.querySelector('#addPeerButton').addEventListener('click', function () {
                 document.querySelector('#peersList')
-                    .appendChild(renderPeer({ Enabled: true, AutoImport: true }, null));
+                    .appendChild(renderPeer({ Enabled: true, AutoImport: true, HideOwnedItems: true }, null));
             });
 
             loadConfig();

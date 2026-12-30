@@ -1,12 +1,12 @@
 # Jellyfin P2P Share
 
-Share media between independent Jellyfin servers, on demand. A peer's library shows up in your
-server as a channel; playing something from it downloads while streaming and caches the result, so
-later plays are local and work with the peer offline. Finished downloads can be imported into a
-real library, where they scrape like any other item.
+Watch a peer’s movies and shows using your existing Jellyfin account. With standard libraries
+enabled, they appear in **Shared Movies** and **Shared Shows**, with Jellyfin search, season
+navigation and local watch progress. Your apps only need access to your own Jellyfin server.
 
-Nothing is mirrored or synced ahead of time, and there is no central server — peers talk to each
-other directly.
+Sync transfers catalogue details and artwork. Video starts downloading when you press play.
+Completed files can play from the verified cache while the peer is offline. Permanent import
+is optional. No extra service or client extension is required.
 
 - Plugin: `P2P Share` (`Jellyfin.Plugin.P2PShare`)
 - Requires **Jellyfin 12.4.x** on **Linux x86-64 or ARM64**
@@ -72,16 +72,31 @@ Peers are paired with a dedicated Jellyfin account. Set this up once on each sid
    the plugin rejects any other account name.
 3. Restrict the account to the libraries you are sharing. If you leave Jellyfin's default library
    access in place, the peer account can reach your entire server.
-4. Exchange the username, password, and your Server ID with your peer, out of band.
-5. Save the peer on the configuration page and select **Sync now**. Check the item count
-   and last successful sync for each peer, then open **My Media → Shared**.
+4. Exchange the server URL and dedicated credentials privately. Include any base path,
+   such as `https://alice.example/jellyfin`. The plugin detects the server ID on sign-in.
+5. On the receiving server, open **Dashboard → P2P Share** and add the peer.
+   Select **Show shared movies and shows in standard Jellyfin libraries** and **Save and sync**.
+   Check the sync result, then allow the Jellyfin library scan to finish.
 
 The full runbook, including the rest of the `UserPolicy` to apply, is in
 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
+## Where titles appear
+
+- **Standard libraries** are opt-in. The plugin creates each library when it first has content.
+  Accounts with all-library access can see both. Grant restricted users access through Jellyfin.
+  Source quality appears in the overview and media details, leaving the title available for search.
+  Audio and episodes missing their show or numbering stay under **Shared**.
+- **Shared** remains the default on upgrade. Leave the checkbox off for the original browsing
+  experience. Switching views gives entries a different Jellyfin identity. Previous channel
+  history may stay with the old entry. Progress stays on the receiving server.
+- **[Seerr](https://docs.seerr.dev/)** is optional for discovery and requests. Include the two
+  libraries in its scan if shared titles should count as available. Exclude them if requests
+  should still be possible for a permanent local copy. Playback always goes through Jellyfin.
+
 ## Using it
 
-- **Source quality** appears beside each shared file in Jellyfin. A movie might read
+- **Source quality** prefixes file names in the original Shared view. A movie might read
   `1920×804 · Example`. Details and the playback source show the codec and bitrate
   when available. Audio lists its codec and sample rate. Files with missing metadata
   show **Quality unknown**. Labels apply to existing entries and leave local titles alone.
@@ -107,7 +122,7 @@ TV naming is skipped rather than guessed.
 
 1. **Share** — grant whole libraries to a dedicated non-admin account, one per peer.
 2. **Sync** — each side pulls the other's catalogue daily and at startup.
-3. **Browse** — the peer's items render in a channel, with artwork proxied through the peer.
+3. **Browse** — Jellyfin indexes managed entries or displays the original Shared view.
 4. **Play** — the client requests a locally-served URL; the plugin fetches missing byte ranges from
    the peer while relaying them to the client.
 5. **Cache** — the file is written to a `.part` file, hash-verified on completion, then renamed.
@@ -194,6 +209,14 @@ The build is warnings-as-errors.
 
 ## Docker test rig
 
+Run `python3 docker/native-smoke.py` after building for the Docker host architecture.
+It uses ffmpeg to generate a short movie and two episodes, creates two disposable 12.4
+servers on loopback ports, and checks pairing, search, artwork, episode navigation, direct
+play, HLS transcoding, resume and removal. Files stay in `.scratch/native-rig/`.
+Use `--keep` to inspect the servers and `--reuse` to rerun after rebuilding.
+
+### Existing media rig
+
 Two independent Jellyfin 12.4 instances with the plugin installed, each with its own config, cache,
 and media, sharing media with each other.
 
@@ -223,6 +246,7 @@ src/Jellyfin.Plugin.P2PShare/
   Api/                               Controllers: peer-facing, stream proxy, admin
   Channel/                           PeerChannel — remote items in "My Media"
   Manifest/                          Catalogue build, sync task, share config, identity
+  Native/                            Managed libraries, metadata and playback resolution
   Cache/                             Store, reader coordinator, eviction
   Import/                            Import planner, service, hardlink, playback-stop watcher
   Peers/                             Peer HTTP client, auth, access validation, upload limiter

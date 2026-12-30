@@ -82,7 +82,7 @@ public class PeerConfig
     /// <summary>
     /// Gets or sets a value indicating whether items we already own are hidden.
     /// </summary>
-    /// <remarks>design-decisions §5.4: opt-in, defaults off. Never auto-hide.</remarks>
+    /// <remarks>Existing settings are preserved. The dashboard preselects hiding for a new peer.</remarks>
     public bool HideOwnedItems { get; set; }
 
 }

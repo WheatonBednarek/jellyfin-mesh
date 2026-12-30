@@ -93,8 +93,7 @@ Jellyfin's default authorization handler fails any off-LAN request from a user w
 
 ### 4. Exchange credentials out of band
 
-Give the peer the username, password, and your **Server ID** (Dashboard → Server ID). Do not send
-them through the plugin.
+Give the peer the server URL and dedicated username and password privately.
 
 ### 5. Configure the peer
 
@@ -104,20 +103,39 @@ On each side, add a peer with:
 |---|---|
 | Name | A display name such as `Alice`. With multiple peers this labels a folder under Shared. |
 | Base URL | `https://alice.example:8920` |
-| Peer server ID | The peer's Server ID — used to keep your session distinct from other peers' |
+| Server ID | Optional. Jellyfin supplies it on first sign-in. |
 | Username / Password | The `peer-*` account the peer created for you |
 | Hide items already in my library | Optional. Hides local matches from this peer and skips seasons with no remaining episodes. |
 
-The **peer server ID matters**: Jellyfin permits only one token per (user, device), so a shared
-device id would make two peers evict each other's sessions. The plugin derives a stable, distinct
-device id per peer.
+Include the server base path in its URL. The plugin derives a stable device ID for each pairing.
+Choose **Save and sync** to apply the configuration or **Sync now** to refresh saved peers.
+Scheduled Tasks and `POST /P2PShare/Sync` also work. In `GET /P2PShare/Peers/Status`,
+`LastSyncUtc` advances on each successful sync. `ItemCount` counts the latest accepted snapshot.
 
-Save the configuration, then select **Sync now**. The button uses the saved settings
-for all enabled peers and reports each result separately. Scheduled Tasks and
-`POST /P2PShare/Sync` also work. In `GET /P2PShare/Peers/Status`, `LastSyncUtc` advances
-on every successful sync. `LastItemSeenUtc` reflects the last catalogue rewrite.
+### 6. Choose the receiving view
 
-Open **My Media → Shared**. With multiple peers, select a library. The manifest counts
+For standard Jellyfin clients, enable **Show shared movies and shows in standard Jellyfin libraries**.
+The setting is `EnableNativeLibraries` in the plugin configuration. The peer can stay on 0.2.
+Upgrading both ends adds parent metadata, HDR color information and subtitle flags.
+
+- **Access.** Review accounts with access to all libraries before enabling. Grant restricted
+  viewers access to Shared Movies and Shared Shows as needed. Keep peer accounts limited to
+  the local libraries you intend to export.
+- **Storage.** The plugin owns `P2PShare/libraries/` under Jellyfin's plugin configuration
+  directory. Keep that directory writable and persistent. Use other paths for local media and
+  imports. The generated shortcuts contain no playable URLs, passwords or tokens.
+- **Refresh.** Jellyfin indexes changed entries after sync. Metadata and artwork edits preserve
+  item paths while the peer's IDs stay stable. An unreachable peer keeps its last catalogue.
+  An accepted replacement retires omitted entries, including the final item in a library.
+  Hiding local matches is evaluated at sync. Old channel watch positions may remain separate.
+- **Rollback.** Turn the option off and choose **Save and sync** before removing the plugin.
+  Wait for the scan. Empty library definitions remain so their names and access settings
+  survive re-enabling. Remove them in Jellyfin if you no longer want those tiles.
+- **Reverse proxies.** Forward the public host and scheme correctly and configure Jellyfin's
+  base URL to match the proxy. The browser may open the signed playback URL directly.
+  A Docker-only hostname in a client response indicates a proxy or version mismatch.
+
+For the original view, leave the option off. Open **My Media → Shared**. With multiple peers, select a library. The manifest counts
 individual episodes, while Shared lists one folder per series. Open a series to see
 its seasons, then open a season to check the episodes. Also verify a later page of films.
 The first load of a large library can take several minutes while Jellyfin indexes it.
@@ -140,13 +158,11 @@ are applied to outgoing responses so older items keep their IDs and watch state.
 
 ## Import
 
-Completed downloads can be hardlinked into a real library, so they become normal library items
-that scrape and appear alongside your own media.
+Import keeps completed files permanently in local libraries. It is independent of the
+metadata-only standard libraries. Leave import paths empty for cache-only use.
 
-- **Hardlink, never move.** A move would break the cache proxy's URL for any in-flight stream.
-  On the same filesystem a hardlink costs zero extra bytes.
-- **Cross-device** is detected up front; the plugin copies and logs it clearly, and still never
-  moves.
+- Completed files can be published directly to the destination. For a file already in
+  the cache, import tries a hardlink, then a move, then a copy. A copy needs extra space.
 - **Naming** follows Jellyfin's conventions:
   - Movies → `ImportFolder/Some Film (1999)/Some Film (1999).mkv`
   - Episodes → `ImportFolder/A Show/Season 01/A Show S01E02.mkv`
