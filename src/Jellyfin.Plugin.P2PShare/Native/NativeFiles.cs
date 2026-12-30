@@ -14,6 +14,7 @@ internal sealed class NativeFiles(string root)
     private readonly HashSet<string> _seen = new(StringComparer.Ordinal);
     internal int MovieCount { get; private set; }
     internal int EpisodeCount { get; private set; }
+    internal HashSet<string> PosterPaths { get; } = new(StringComparer.Ordinal);
     internal bool Changed => ChangedPaths.Count != 0;
     internal HashSet<string> ChangedPaths { get; } = new(StringComparer.Ordinal);
     internal HashSet<string> RefreshArtwork { get; } = new(StringComparer.Ordinal);
@@ -47,6 +48,8 @@ internal sealed class NativeFiles(string root)
             EpisodeCount++;
         }
 
+        if (!string.IsNullOrEmpty(item.ImageTags?.GetValueOrDefault("Primary") ?? item.PrimaryImageTag))
+            PosterPaths.Add(stem + ".strm");
         Put(stem + ".strm", marker + NativeCatalog.Hash(JsonSerializer.Serialize(item)) + " "
             + NativeCatalog.Hash(JsonSerializer.Serialize(new { item.ImageTags, item.PrimaryImageTag })));
 

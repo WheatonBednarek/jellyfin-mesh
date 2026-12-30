@@ -88,6 +88,10 @@ public class AdminController : ControllerBase
         });
     }
 
+    /// <summary>Count locally indexed shared videos and their primary images.</summary>
+    [HttpGet("Coverage")]
+    public IActionResult Coverage() => Ok(_libraries.Coverage());
+
     /// <summary>
     /// Gets a compact status summary for the configuration page.
     /// </summary>

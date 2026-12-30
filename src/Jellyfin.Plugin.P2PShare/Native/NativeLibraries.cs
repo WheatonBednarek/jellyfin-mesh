@@ -1,3 +1,5 @@
+using Jellyfin.Data.Enums;
+using MediaBrowser.Controller.Entities;
 using Jellyfin.Plugin.P2PShare.Cache;
 using Jellyfin.Plugin.P2PShare.Channel;
 using Jellyfin.Plugin.P2PShare.Configuration;
@@ -20,6 +22,39 @@ public sealed class NativeLibraries(
     {
         var folder = folders.FirstOrDefault(f => f.Locations is [var root] && root == path);
         return Guid.TryParse(folder?.ItemId, out var id) && id != Guid.Empty ? id : null;
+    }
+
+    // Use Jellyfin's own folder query without presentation grouping. Otherwise
+    // incomplete entries collapse into a single row precisely when counting matters.
+    private IEnumerable<BaseItem> Indexed()
+    {
+        var folders = library.GetVirtualFolders(false);
+        foreach (var name in new[] { NativeFiles.Movies, NativeFiles.Shows })
+        {
+            var path = Path.Combine(catalog.Root, name);
+            if (DedicatedFolder(folders, path) is not { } id || library.GetItemById(id) is not Folder folder)
+                continue;
+            var rows = folder.GetItemList(new InternalItemsQuery
+            {
+                Recursive = true,
+                GroupByPresentationUniqueKey = false,
+                IncludeItemTypes = [name == NativeFiles.Movies ? BaseItemKind.Movie : BaseItemKind.Episode]
+            });
+            foreach (var item in rows)
+                if (catalog.Owns(item.Path)) yield return item;
+        }
+    }
+
+    internal object Coverage()
+    {
+        var rows = Indexed().ToList();
+        return new
+        {
+            Movies = rows.Count(i => i is MediaBrowser.Controller.Entities.Movies.Movie),
+            Episodes = rows.Count(i => i is MediaBrowser.Controller.Entities.TV.Episode),
+            Images = rows.Count(i => i.HasImage(ImageType.Primary)),
+            Total = rows.Count
+        };
     }
 
     internal async Task<string?> SyncAsync(PluginConfiguration config, CancellationToken token)
@@ -124,6 +159,18 @@ public sealed class NativeLibraries(
                             QueueImages(id, RefreshPriority.Low);
                         }
                     }
+                }
+            }
+
+            else if (config.EnableNativeLibraries && files.PosterPaths.Count > 0)
+            {
+                // A failed fetch does not change the peer's ETag. Retry only
+                // missing primary images advertised in the current snapshot.
+                foreach (var item in Indexed())
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (!item.HasImage(ImageType.Primary) && files.PosterPaths.Contains(item.Path))
+                        QueueImages(item.Id, RefreshPriority.Normal);
                 }
             }
 
