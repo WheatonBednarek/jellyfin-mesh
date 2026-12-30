@@ -227,7 +227,8 @@ def exercise(state, video):
         assert ep.get('SeasonId'), ep
     results = items(receiver, bt, bu, SearchTerm='Smoke Movie')
     assert any(x['Id'] == movie['Id'] for x in results), results
-    status, _, artwork = req(receiver, f'/Items/{movie["Id"]}/Images/Primary', token=bt, raw=True)
+    status, _, artwork = wait_for('background poster fetch', lambda:
+        req(receiver, f'/Items/{movie["Id"]}/Images/Primary', token=bt, raw=True))
     assert status == 200 and len(artwork) > 100
     before = {x['Name']: x['Id'] for x in found}
     sync2 = req(receiver, '/P2PShare/Sync', 'POST', token=bt)

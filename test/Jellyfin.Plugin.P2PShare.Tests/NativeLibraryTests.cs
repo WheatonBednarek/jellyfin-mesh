@@ -19,6 +19,26 @@ public sealed class NativeLibraryTests : IDisposable
     public void Dispose() => Directory.Delete(_root, recursive: true);
 
     [Fact]
+    public void TargetOnlyTheDedicatedLibraryWithAUsableId()
+    {
+        var id = Guid.NewGuid();
+        var folder = new MediaBrowser.Model.Entities.VirtualFolderInfo
+        {
+            ItemId = id.ToString("N"),
+            Locations = ["/mesh/movies"]
+        };
+        Assert.Equal(id, NativeLibraries.DedicatedFolder([folder], "/mesh/movies"));
+        Assert.Null(NativeLibraries.DedicatedFolder([folder], "/mesh/shows"));
+        folder.Locations = ["/mesh/movies", "/media/local"];
+        Assert.Null(NativeLibraries.DedicatedFolder([folder], "/mesh/movies"));
+        folder.Locations = ["/mesh/movies"];
+        folder.ItemId = Guid.Empty.ToString();
+        Assert.Null(NativeLibraries.DedicatedFolder([folder], "/mesh/movies"));
+        folder.ItemId = "";
+        Assert.Null(NativeLibraries.DedicatedFolder([folder], "/mesh/movies"));
+    }
+
+    [Fact]
     public void MetadataAndContentUpdatesKeepItemPathAndOnlyChangedArtworkIsRefetched()
     {
         var row = Row();

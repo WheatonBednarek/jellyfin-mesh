@@ -101,17 +101,29 @@ public sealed class NativeMetadata(NativeCatalog catalog, IMediaStreamRepository
         request.Headers.TryAddWithoutValidation("Authorization", $"MediaBrowser Token=\"{peer.AccessToken}\"");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
-        using var response = await client.Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
-        var mime = response.Content.Headers.ContentType?.MediaType;
-        if (!response.IsSuccessStatusCode || mime is not ("image/jpeg" or "image/png"))
+        try
+        {
+            using var response = await client.Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
+            var mime = response.Content.Headers.ContentType?.MediaType;
+            if (!response.IsSuccessStatusCode || mime is not ("image/jpeg" or "image/png"))
+            {
+                return new();
+            }
+
+            await response.Content.LoadIntoBufferAsync(16 * 1024 * 1024, timeout.Token).ConfigureAwait(false);
+            var bytes = await response.Content.ReadAsByteArrayAsync(timeout.Token).ConfigureAwait(false);
+            var image = new DynamicImageResponse { HasImage = true, Stream = new MemoryStream(bytes, writable: false) };
+            image.SetFormatFromMimeType(mime);
+            return image;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // A peer image timeout must not cancel the parent library operation.
+            return new();
+        }
+        catch (HttpRequestException)
         {
             return new();
         }
-
-        await response.Content.LoadIntoBufferAsync(16 * 1024 * 1024, timeout.Token).ConfigureAwait(false);
-        var bytes = await response.Content.ReadAsByteArrayAsync(timeout.Token).ConfigureAwait(false);
-        var image = new DynamicImageResponse { HasImage = true, Stream = new MemoryStream(bytes, writable: false) };
-        image.SetFormatFromMimeType(mime);
-        return image;
     }
 }

@@ -16,6 +16,12 @@ public sealed class NativeLibraries(
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
 
+    internal static Guid? DedicatedFolder(IEnumerable<VirtualFolderInfo> folders, string path)
+    {
+        var folder = folders.FirstOrDefault(f => f.Locations is [var root] && root == path);
+        return Guid.TryParse(folder?.ItemId, out var id) && id != Guid.Empty ? id : null;
+    }
+
     internal async Task<string?> SyncAsync(PluginConfiguration config, CancellationToken token)
     {
         await _gate.WaitAsync(token).ConfigureAwait(false);
@@ -64,6 +70,61 @@ public sealed class NativeLibraries(
                 directories.Invalidate(path);
             }
 
+            var changed = files.Changed;
+            changed |= await EnsureLibrary(NativeFiles.Movies, "Shared Movies", CollectionTypeOptions.movies, files.MovieCount).ConfigureAwait(false);
+            changed |= await EnsureLibrary(NativeFiles.Shows, "Shared Shows", CollectionTypeOptions.tvshows, files.EpisodeCount).ConfigureAwait(false);
+            if (changed)
+            {
+                // In 12.4 the initial refresh saves the presentation key only after
+                // remote images finish. Without it, hundreds of new movies collapse
+                // into a single result. Queue local metadata for BOTH libraries first.
+                var folders = library.GetVirtualFolders(false);
+                var targets = new List<Guid>();
+                var fallback = false;
+                foreach (var name in new[] { NativeFiles.Movies, NativeFiles.Shows })
+                {
+                    var path = Path.Combine(catalog.Root, name);
+                    if (!files.ChangedPaths.Any(p => p.StartsWith(path + Path.DirectorySeparatorChar, StringComparison.Ordinal)))
+                    {
+                        continue;
+                    }
+
+                    if (DedicatedFolder(folders, path) is { } id)
+                    {
+                        targets.Add(id);
+                        providers.QueueRefresh(id, new MetadataRefreshOptions(directories)
+                        {
+                            ImageRefreshMode = MetadataRefreshMode.None
+                        }, RefreshPriority.High);
+                    }
+                    else
+                    {
+                        // Jellyfin can lag behind AddVirtualFolder. Never apply
+                        // special refresh options to a mixed or unrelated library.
+                        fallback = true;
+                    }
+                }
+
+                if (fallback || targets.Count == 0)
+                {
+                    library.QueueLibraryScan();
+                }
+
+                // Revisit missing art after metadata, without replacing existing
+                // images or re-running other metadata providers.
+                if (config.EnableNativeLibraries)
+                {
+                    foreach (var id in targets)
+                    {
+                        providers.QueueRefresh(id, new MetadataRefreshOptions(directories)
+                        {
+                            MetadataRefreshMode = MetadataRefreshMode.None,
+                            ImageRefreshMode = MetadataRefreshMode.FullRefresh
+                        }, RefreshPriority.Low);
+                    }
+                }
+            }
+
             // Jellyfin keeps existing artwork during an ordinary scan. Replace it only
             // when the peer actually changes the image tags for an indexed item.
             foreach (var path in files.RefreshArtwork)
@@ -77,14 +138,6 @@ public sealed class NativeLibraries(
                         ReplaceAllImages = true
                     }, RefreshPriority.Low);
                 }
-            }
-
-            var changed = files.Changed;
-            changed |= await EnsureLibrary(NativeFiles.Movies, "Shared Movies", CollectionTypeOptions.movies, files.MovieCount).ConfigureAwait(false);
-            changed |= await EnsureLibrary(NativeFiles.Shows, "Shared Shows", CollectionTypeOptions.tvshows, files.EpisodeCount).ConfigureAwait(false);
-            if (changed)
-            {
-                library.QueueLibraryScan();
             }
 
             if (!config.EnableNativeLibraries)
