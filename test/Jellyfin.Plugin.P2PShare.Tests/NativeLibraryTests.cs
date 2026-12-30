@@ -194,6 +194,25 @@ public sealed class NativeLibraryTests : IDisposable
     }
 
     [Theory]
+    [InlineData("X-Forwarded-Proto", "https, http", "https")]
+    [InlineData("CF-Visitor", "{\"scheme\":\"https\"}", "https")]
+    [InlineData("CF-Visitor", "broken", "http")]
+    [InlineData("Referer", "https://tv.example/web/", "https")]
+    [InlineData("Origin", "https://other.example", "http")]
+    [InlineData("X-Forwarded-Host", "other.example", "http")]
+    public void ProxyHintsCanOnlyUpgradeTheScheme(string header, string value, string expected)
+    {
+        var request = new DefaultHttpContext().Request;
+        request.Scheme = "http";
+        request.Host = new HostString("tv.example");
+        request.Headers["X-Forwarded-Proto"] = "http";
+        request.Headers[header] = value;
+        Assert.Equal(expected, ClientStreamFilter.ClientScheme(request));
+        request.Scheme = "https";
+        Assert.Equal("https", ClientStreamFilter.ClientScheme(request));
+    }
+
+    [Theory]
     [InlineData("https://example.test", "https://example.test/P2PShare/Manifest")]
     [InlineData("https://example.test/media/", "https://example.test/media/P2PShare/Manifest")]
     public void PeerRequestsPreserveServerBasePath(string url, string expected)

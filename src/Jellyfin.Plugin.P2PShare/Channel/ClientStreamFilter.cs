@@ -52,6 +52,7 @@ internal sealed class ClientStreamFilter(StreamTokenService tokens) : IResultFil
             return;
         }
 
+        var scheme = ClientScheme(request);
         foreach (var source in sources)
         {
             if (source.Protocol != MediaProtocol.Http || source.Path?.Contains(Route, StringComparison.Ordinal) != true
@@ -74,8 +75,47 @@ internal sealed class ClientStreamFilter(StreamTokenService tokens) : IResultFil
                 continue;
             }
 
-            source.Path = UriHelper.BuildAbsolute(request.Scheme, request.Host, request.PathBase,
+            source.Path = UriHelper.BuildAbsolute(scheme, request.Host, request.PathBase,
                 new PathString(Route + key), new QueryString(url.Query));
         }
+    }
+
+    // A TLS terminator may sit in front of another HTTP proxy. Use these hints only
+    // to upgrade the scheme in this response. Never select a host from a forwarded
+    // header, change the request, or send an internal ffmpeg fetch to that address.
+    internal static string ClientScheme(HttpRequest request)
+    {
+        if (request.IsHttps || string.Equals(request.Headers["X-Forwarded-Proto"].ToString()
+            .Split(',', 2)[0].Trim(), "https", StringComparison.OrdinalIgnoreCase))
+        {
+            return "https";
+        }
+
+        // Cloudflare Tunnel preserves the visitor protocol even when the last
+        // reverse proxy overwrites X-Forwarded-Proto with its own local scheme.
+        if (request.Headers["CF-Visitor"] is { Count: 1 } visitor && visitor[0] is { Length: <= 256 } json)
+        {
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(json);
+                if (doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object
+                    && doc.RootElement.TryGetProperty("scheme", out var scheme)
+                    && scheme.ValueKind == System.Text.Json.JsonValueKind.String && scheme.ValueEquals("https"))
+                {
+                    return "https";
+                }
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                // Optional hints must not break playback.
+            }
+        }
+
+        return IsSecureOrigin(request.Headers.Origin) || IsSecureOrigin(request.Headers.Referer)
+            ? "https" : request.Scheme;
+
+        bool IsSecureOrigin(string? value) => Uri.TryCreate(value, UriKind.Absolute, out var uri)
+            && uri.Scheme == "https"
+            && string.Equals(uri.Authority, request.Host.Value, StringComparison.OrdinalIgnoreCase);
     }
 }
