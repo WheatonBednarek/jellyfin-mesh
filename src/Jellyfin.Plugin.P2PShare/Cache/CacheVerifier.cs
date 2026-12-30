@@ -29,8 +29,6 @@ public sealed class CacheVerifier
 {
     private readonly CacheStore _cacheStore;
     private readonly CachePathResolver _pathResolver;
-    private readonly Import.ImportPlanner _importPlanner;
-    private readonly Manifest.ManifestCache _manifestCache;
     private readonly ILogger<CacheVerifier> _logger;
 
     /// <summary>
@@ -41,14 +39,10 @@ public sealed class CacheVerifier
     public CacheVerifier(
         CacheStore cacheStore,
         CachePathResolver pathResolver,
-        Import.ImportPlanner importPlanner,
-        Manifest.ManifestCache manifestCache,
         ILogger<CacheVerifier> logger)
     {
         _cacheStore = cacheStore;
         _pathResolver = pathResolver;
-        _importPlanner = importPlanner;
-        _manifestCache = manifestCache;
         _logger = logger;
     }
 
@@ -165,33 +159,11 @@ public sealed class CacheVerifier
 
             var finalPath = partPath;
 
-            // Promote STRAIGHT INTO THE LIBRARY when an import path is configured.
-            //
-            // This is the single location design: the downloaded bytes are renamed once, to the
-            // name and folder the library will scan, and playback then reads them from there. No
-            // hardlink and no second copy exist anywhere, so the film occupies exactly one place
-            // on disk.
-            //
-            // The previous design promoted inside the cache directory and then HARDLINKED into the
-            // library. That was an optimisation to avoid a second copy, but it made the import
-            // target's filesystem layout load-bearing: a hardlink cannot cross a Docker mount
-            // root, and it failed with EXDEV even between two mounts backing the identical host
-            // directory. The plugin degraded that to a full copy, so the "optimisation" silently
-            // doubled storage whenever the layout was not exactly right — and it forced the cache
-            // and the library to share a mount forever.
-            //
-            // Moving instead of linking removes the constraint entirely: the library can live on
-            // any filesystem, and there is still only ever one copy of the bytes.
-            var libraryPath = ResolveLibraryPath(record);
-            var wantFinalPath = libraryPath ?? ResolveFinalPath(record, partPath);
-
+            // Playing through the end is not authorization to publish to a library.
+            // ImportService applies owner policy, size limits and dry run separately.
+            var wantFinalPath = ResolveFinalPath(partPath);
             try
             {
-                if (libraryPath is not null)
-                {
-                    Directory.CreateDirectory(Path.GetDirectoryName(libraryPath)!);
-                }
-
                 // design-decisions §5.2: atomic publish. Overwrite is safe because a previous promotion of
                 // the same content-hash key produced byte-identical content.
                 File.Move(partPath, wantFinalPath, overwrite: true);
@@ -309,68 +281,6 @@ public sealed class CacheVerifier
     }
 
     /// <summary>
-    /// Computes where a completed entry should be published inside the media library.
-    /// </summary>
-    /// <param name="record">The cache row being completed.</param>
-    /// <returns>The library path, or null when no import path is configured.</returns>
-    /// <remarks>
-    /// <para>
-    /// Returns null unless an import path is configured, is present on disk, and the item can be
-    /// resolved in the catalogue. Any of those missing means "leave the bytes in the cache",
-    /// which is always safe: playback works from there and the nightly sweep can import later.
-    /// </para>
-    /// <para>
-    /// Deliberately does NOT consult the auto-import toggle or the size cap. Those control
-    /// whether a film is <em>adopted into the library</em>, which is a policy decision the sweep
-    /// already owns. This method answers only "where would it go", and refusing to publish here
-    /// would leave a complete, verified file stranded in a cache that the evictor will not
-    /// reclaim — the worst of both outcomes.
-    /// </para>
-    /// </remarks>
-    private string? ResolveLibraryPath(CacheEntryRecord record)
-    {
-        var configuration = Plugin.Instance?.Configuration;
-        if (configuration is null || !configuration.HasAnyImportPath)
-        {
-            return null;
-        }
-
-        // A row that already names a library path is done; do not compute it twice.
-        if (record.FinalPath is { Length: > 0 } existing
-            && !existing.EndsWith(".part", StringComparison.Ordinal)
-            && File.Exists(existing))
-        {
-            return existing;
-        }
-
-        var stored = _manifestCache.GetItem(record.CacheKey);
-        if (stored is null)
-        {
-            // No catalogue entry: the peer's listing is gone, so we cannot name the file. Leaving
-            // it in the cache is correct; the name is unrecoverable anyway.
-            return null;
-        }
-
-        try
-        {
-            var plan = _importPlanner.Plan(
-                stored.Item,
-                record.CacheKey,
-                record.PartPath,
-                configuration);
-
-            return plan.IsActionable && plan.DestinationPath.Length > 0
-                ? plan.DestinationPath
-                : null;
-        }
-        catch (Exception ex) when (ex is IOException or ArgumentException or NotSupportedException)
-        {
-            _logger.LogWarning(ex, "Could not compute a library path for {Key}", record.CacheKey);
-            return null;
-        }
-    }
-
-    /// <summary>
     /// Resolves the <c>.part</c> path for an entry, deriving it when the row has none.
     /// </summary>
     /// <param name="record">The cache row.</param>
@@ -414,30 +324,12 @@ public sealed class CacheVerifier
     /// <summary>
     /// Chooses the name a completed entry should carry.
     /// </summary>
-    /// <param name="record">The cache row.</param>
     /// <param name="partPath">The current part path.</param>
     /// <returns>The final path to rename to.</returns>
-    private static string ResolveFinalPath(CacheEntryRecord record, string partPath)
+    private static string ResolveFinalPath(string partPath)
     {
-        // A previously chosen final path is reused only when it sits in the SAME directory as the
-        // file being promoted.
-        //
-        // It is otherwise a stale snapshot: the cache root can be reconfigured, and an earlier
-        // attempt at the old location leaves a FinalPath pointing at a directory that may no
-        // longer exist. Honouring that produced
-        //   DirectoryNotFoundException: Could not find a part of the path '/cache/p2pshare/...'
-        // and the entry kept its .part name forever. Deriving the name from the part path is
-        // always correct, because the part path is resolved live.
-        if (record.FinalPath is { Length: > 0 } final
-            && !string.Equals(final, partPath, StringComparison.Ordinal)
-            && string.Equals(
-                Path.GetDirectoryName(final),
-                Path.GetDirectoryName(partPath),
-                StringComparison.Ordinal))
-        {
-            return final;
-        }
-
+        // A migrated FinalPath may point at a real library file. Derive the
+        // cache name exclusively from the part we verified, never that old row.
         // design-decisions §5.2: the final name is simply the part name without the suffix.
         const string suffix = ".part";
         if (partPath.EndsWith(suffix, StringComparison.Ordinal))

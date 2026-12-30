@@ -1,3 +1,8 @@
+using Jellyfin.Plugin.P2PShare.Cache;
+using Jellyfin.Plugin.P2PShare.Storage;
+using Jellyfin.Plugin.P2PShare.Configuration;
+using Jellyfin.Plugin.P2PShare.Peers;
+using Microsoft.Extensions.Logging.Abstractions;
 using System;
 using System.IO;
 using System.Threading.Tasks;
@@ -7,99 +12,50 @@ using Xunit;
 
 namespace Jellyfin.Plugin.P2PShare.Tests;
 
-/// <summary>
-/// Pins the property that a completed download occupies exactly one place on disk.
-/// </summary>
-/// <remarks>
-/// <para>
-/// The plugin used to promote inside the cache directory and then HARDLINK into the library. The
-/// link avoided a second copy, but it made the two directories' filesystem layout load-bearing: a
-/// hardlink cannot cross a mount root, and on the reference host it failed with EXDEV even between
-/// two mounts backing the identical directory. The plugin degraded that to a full copy, silently
-/// duplicating multi-GB films.
-/// </para>
-/// <para>
-/// Completion now publishes straight into the library, so the bytes are renamed once and read
-/// back from the library path. These tests assert the resulting invariants, which are the whole
-/// point of the change and are invisible if they regress.
-/// </para>
-/// </remarks>
+/// <summary>Playing to completion and publishing a permanent copy are separate operations.</summary>
 public class SingleLocationImportTests
 {
-    /// <summary>
-    /// A moved file occupies the library only, and keeps its exact bytes.
-    /// </summary>
     [Fact]
-    public async Task PublishedFile_LivesOnlyInTheLibrary()
+    public async Task VerificationDoesNotPublishToAnExistingLibraryPath()
     {
-        var cacheDir = NewDir();
-        var libraryDir = NewDir();
-
+        var root = NewDir();
         try
         {
-            var cachePath = Path.Combine(cacheDir, "abc.part");
-            var libraryPath = Path.Combine(libraryDir, "Some Film (1999)", "Some Film (1999).mp4");
-            var payload = new byte[4096];
-            Random.Shared.NextBytes(payload);
-            await File.WriteAllBytesAsync(cachePath, payload, TestContext.Current.CancellationToken);
-
-            Directory.CreateDirectory(Path.GetDirectoryName(libraryPath)!);
-            File.Move(cachePath, libraryPath);
-
-            Assert.True(File.Exists(libraryPath));
-            Assert.False(File.Exists(cachePath));
-            Assert.Equal(payload, await File.ReadAllBytesAsync(libraryPath, TestContext.Current.CancellationToken));
+            var paths = TestPluginPaths.Create(root);
+            using var state = new StateStore(paths);
+            var resolver = new CachePathResolver(paths);
+            var store = new CacheStore(paths, resolver, state, NullLogger<CacheStore>.Instance);
+            var verifier = new CacheVerifier(store, resolver, NullLogger<CacheVerifier>.Instance);
+            var key = new string('a', 64);
+            var part = Path.Combine(root, key + ".part");
+            var destination = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "movies")).FullName, "film.mkv");
+            var token = TestContext.Current.CancellationToken;
+            await File.WriteAllTextAsync(part, "data", token);
+            await File.WriteAllTextAsync(destination, "original", token);
+            await store.UpsertAsync(key, CacheEntryState.Partial, 4, 4, cancellationToken: token);
+            var entry = new CacheEntryRecord { CacheKey = key, TotalBytes = 4, PartPath = part, FinalPath = destination };
+            var result = await verifier.FinalizeAsync(entry, null, token);
+            Assert.Equal(CacheEntryState.Complete, result.State);
+            Assert.Equal(Path.Combine(root, key), result.FinalPath);
+            Assert.Equal("original", await File.ReadAllTextAsync(destination, token));
         }
-        finally
-        {
-            Cleanup(cacheDir);
-            Cleanup(libraryDir);
-        }
+        finally { Cleanup(root); }
     }
 
-    /// <summary>
-    /// A move works across directories, unlike a hardlink across mount roots.
-    /// </summary>
-    /// <remarks>
-    /// This is the specific failure the design change removes. The test cannot create a real mount
-    /// boundary, but it does assert the operation the plugin now relies on: a rename between two
-    /// directories on the same filesystem, with no link step involved.
-    /// </remarks>
     [Fact]
-    public async Task MoveNeedsNoLinkAndNoSecondCopy()
+    public void AutomaticPublicationRequiresExplicitOptInAndOwnerPermission()
     {
-        var cacheDir = NewDir();
-        var libraryDir = NewDir();
-
-        try
-        {
-            var cachePath = Path.Combine(cacheDir, "key.part");
-            await File.WriteAllTextAsync(cachePath, "content", TestContext.Current.CancellationToken);
-
-            var source = cachePath;
-            var destination = Path.Combine(libraryDir, "out.mp4");
-            Directory.CreateDirectory(libraryDir);
-
-            // Same operation the importer performs, and the promotion path performs directly.
-            File.Move(source, destination, overwrite: true);
-
-            Assert.False(File.Exists(source), "the cache name must not survive the move");
-            Assert.True(File.Exists(destination));
-        }
-        finally
-        {
-            Cleanup(cacheDir);
-            Cleanup(libraryDir);
-        }
+        var peer = new PeerConfig();
+        Assert.False(peer.AutoImport);
+        Assert.True(PeerSavePolicy.Permitted(peer));
+        peer.AutoImport = true;
+        peer.OwnerAllowsSaves = false;
+        Assert.False(PeerSavePolicy.Permitted(peer));
+        peer.OwnerAllowsSaves = true;
+        peer.Enabled = false;
+        Assert.False(PeerSavePolicy.Permitted(peer));
     }
 
-    /// <summary>
-    /// The importer's destination rules still place files under the configured root.
-    /// </summary>
-    /// <remarks>
-    /// Publishing moved earlier in the pipeline, but the planner remains the single source of the
-    /// library path for both the verifier and the sweep, so its containment guarantee still matters.
-    /// </remarks>
     [Fact]
     public void PlannerKeepsEveryDestinationInsideTheLibraryRoot()
     {

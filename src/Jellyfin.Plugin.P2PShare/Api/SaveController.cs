@@ -19,6 +19,22 @@ public sealed class SaveController(ManualSave saves) : ControllerBase
     [HttpGet("Status")]
     public IActionResult Status() => Ok(saves.Status);
 
+    /// <summary>List saves in queue order.</summary>
+    [HttpGet("Queue")]
+    public IActionResult Queue() { saves.StartQueue(); return Ok(saves.Queue); }
+
+    /// <summary>Find destinations for a managed Jellyfin item.</summary>
+    [HttpGet("Item/{itemId:guid}")]
+    public IActionResult Item(Guid itemId) => Ok(saves.Item(itemId));
+
+    /// <summary>Dismiss an inactive entry without touching files or stopping a transfer.</summary>
+    [HttpPost("{id}/Dismiss")]
+    public IActionResult Dismiss(string id) => Ok(new { Removed = saves.Dismiss(id) });
+
+    /// <summary>Retry a failed or cancelled save.</summary>
+    [HttpPost("{id}/Retry")]
+    public IActionResult Retry(string id) => Ok(saves.Retry(id));
+
     /// <summary>Start a save using a server-generated choice.</summary>
     [HttpPost("{id}")]
     public IActionResult Start(string id) => Ok(saves.Start(id));
@@ -27,7 +43,6 @@ public sealed class SaveController(ManualSave saves) : ControllerBase
     [HttpPost("{id}/Cancel")]
     public IActionResult Cancel(string id)
     {
-        saves.Cancel(id);
-        return Ok(saves.Status);
+        return Ok(saves.Cancel(id));
     }
 }

@@ -502,7 +502,8 @@ public sealed class StreamCoordinator
         long from,
         long want,
         long total,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool isSave = false)
     {
         var client = _clientFactory.GetClient(peer);
         using var request = new HttpRequestMessage(
@@ -515,6 +516,8 @@ public sealed class StreamCoordinator
                 "Authorization",
                 string.Concat("MediaBrowser Token=\"", peer.AccessToken, "\""));
         }
+
+        if (isSave) request.Headers.Add("X-Mesh-Action", "save");
 
         // Ask for exactly the interval we are missing. The peer's blob endpoint is
         // range-correct against real files, so this resolves a seek directly.
@@ -531,7 +534,7 @@ public sealed class StreamCoordinator
                 && string.Equals(range.Unit, "bytes", StringComparison.OrdinalIgnoreCase)
                 && (length is null || length == want)
                 && (total <= 0 || range.Length is null || range.Length == total))
-            || (response.StatusCode == HttpStatusCode.OK && from == 0
+            || (response.StatusCode == HttpStatusCode.OK && from == 0 && (!isSave || want == total)
                 && (total <= 0 || length is null || length == total)))
         {
             Interlocked.Increment(ref _fetchCalls);
@@ -539,6 +542,8 @@ public sealed class StreamCoordinator
         }
 
         response.Dispose();
+        if (isSave && response.StatusCode == HttpStatusCode.Forbidden)
+            throw new InvalidOperationException("The owner declined this save. Sync the connection to check access.");
         throw new IOException(
             $"Peer returned HTTP {(int)response.StatusCode} without the requested range at offset {from}.");
     }

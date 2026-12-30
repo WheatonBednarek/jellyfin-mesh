@@ -192,7 +192,7 @@ public sealed class ImportService
             return false;
         }
 
-        var stored = _manifestCache.GetItem(cacheKey);
+        var stored = _manifestCache.GetPlaybackItem(cacheKey, configuration.Peers);
         if (stored is null)
         {
             _logger.LogDebug("Skipping import of {Key}: no manifest entry (peer may be gone)", cacheKey);
@@ -204,7 +204,7 @@ public sealed class ImportService
         var peer = configuration.Peers.FirstOrDefault(
             p => string.Equals(p.ResolvePeerId(), stored.PeerServerId, StringComparison.Ordinal));
 
-        if (peer is null || !peer.AutoImport)
+        if (peer is null || !peer.AutoImport || !Peers.PeerSavePolicy.Permitted(peer))
         {
             return false;
         }
@@ -249,48 +249,17 @@ public sealed class ImportService
 
             if (File.Exists(plan.DestinationPath))
             {
-                // Already there: mark imported so we stop retrying it forever.
-                //
-                // The normal case now, not an edge case. The verifier publishes a completed
-                // download straight to this path, so by the time the sweep looks the bytes are
-                // already in the library and there is nothing to move. Treating this as "done"
-                // rather than as a link target is what keeps the whole flow to a single copy.
-                await MarkImportedAsync(cacheKey).ConfigureAwait(false);
+                // A pre-existing path can be an unrelated local edition.
+                if (string.Equals(source, plan.DestinationPath, StringComparison.Ordinal))
+                    await MarkImportedAsync(cacheKey).ConfigureAwait(false);
                 return false;
             }
 
-            // The file is still only in the cache, which happens when verification ran with no
-            // import path configured and one has since been set. Prefer a link — it costs no
-            // space — but a link cannot cross a filesystem or a mount root, so fall back to a
-            // move, and only then to a copy.
-            //
-            // A MOVE is the better fallback of the two: it leaves exactly one copy of the bytes
-            // and needs no further space. It is safe because an in-flight reader holds the file
-            // open by handle, and this runs under the key gate, so nothing else can be appending.
-            // A copy is the last resort, and is the only path that duplicates the film.
-            if (!HardLink.TryCreate(plan.DestinationPath, source) || !File.Exists(plan.DestinationPath))
+            // Keep the cache path valid for readers. Stage cross-volume copies on the
+            // destination volume and never replace a file created by another writer.
+            if (!HardLink.TryCreate(plan.DestinationPath, source))
             {
-                try
-                {
-                    File.Move(source, plan.DestinationPath, overwrite: true);
-                    _logger.LogInformation(
-                        "Moved {Name} into {Path} (no hardlink possible on this layout)",
-                        stored.Name,
-                        plan.DestinationPath);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    // Last resort: duplicate the bytes. Keep the cache file, because a reader may
-                    // still hold that path and it is what makes the item playable if the peer
-                    // disappears.
-                    _logger.LogWarning(
-                        ex,
-                        "Could not move {Name} into {Path}; copying instead (this duplicates the file)",
-                        stored.Name,
-                        plan.DestinationPath);
-
-                    await CopyFileAsync(source, plan.DestinationPath, cancellationToken).ConfigureAwait(false);
-                }
+                await CopyFileAsync(source, plan.DestinationPath, cancellationToken).ConfigureAwait(false);
             }
             else
             {
@@ -490,7 +459,7 @@ public sealed class ImportService
             }
 
             // Atomic publish so a scan never sees a half-written file.
-            File.Move(temp, destination, overwrite: true);
+            File.Move(temp, destination, overwrite: false);
         }
         finally
         {

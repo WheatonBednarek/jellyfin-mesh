@@ -164,6 +164,20 @@ public class StreamingPlaybackTests
         Assert.Equal(0, handle.TrackedExtent);
     }
 
+    [Fact]
+    public async Task BackgroundSaveYieldsAndMarksEachRangeWithoutFillingPlaybackCache()
+    {
+        using var rig = new Rig();
+        var token = TestContext.Current.CancellationToken;
+        await using var save = new SaveRangeStream(rig.Coordinator, rig.Peer, rig.Item, rig.Data.Length);
+        var actual = new byte[rig.Data.Length];
+        await save.ReadExactlyAsync(actual, token);
+        Assert.Equal(rig.Data, actual);
+        Assert.Equal(2, rig.Handler.MarkedSaves);
+        Assert.Equal(new[] { (0, 524287), (524288, 1048575) }, rig.Handler.Requests.ToArray());
+        Assert.Null(await rig.Store.GetRecordAsync(rig.Item.IdentitySignature));
+    }
+
     private sealed class Rig : IDisposable
     {
         private readonly string _root = Path.Combine(Path.GetTempPath(), "mesh-stream-" + Guid.NewGuid().ToString("N"));
@@ -183,8 +197,7 @@ public class StreamingPlaybackTests
             var resolver = new CachePathResolver(paths);
             _state = new StateStore(paths);
             Store = new CacheStore(paths, resolver, _state, NullLogger<CacheStore>.Instance);
-            var manifest = new ManifestCache(_state, NullLogger<ManifestCache>.Instance);
-            var verifier = new CacheVerifier(Store, resolver, new ImportPlanner(), manifest, NullLogger<CacheVerifier>.Instance);
+            var verifier = new CacheVerifier(Store, resolver, NullLogger<CacheVerifier>.Instance);
             _factory = new PeerClientFactory(new FakeClientFactory(Handler), NullLogger<PeerClientFactory>.Instance);
             Coordinator = new StreamCoordinator(Store, verifier, _factory, null!, NullLogger<StreamCoordinator>.Instance);
             Configuration = new PluginConfiguration();
@@ -239,8 +252,11 @@ public class StreamingPlaybackTests
         internal TaskCompletionSource<bool> GateEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource<bool> Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+        internal int MarkedSaves { get; private set; }
+
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            if (request.Headers.TryGetValues("X-Mesh-Action", out var values) && values.Single() == "save") MarkedSaves++;
             var requested = Assert.Single(request.Headers.Range!.Ranges);
             var start = checked((int)requested.From!.Value);
             var end = checked((int)requested.To!.Value);
