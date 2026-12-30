@@ -79,7 +79,7 @@ public sealed class NativeLibraries(
                 // remote images finish. Without it, hundreds of new movies collapse
                 // into a single result. Queue local metadata for BOTH libraries first.
                 var folders = library.GetVirtualFolders(false);
-                var targets = new List<Guid>();
+                var targets = new List<(Guid Id, string Folder)>();
                 var fallback = false;
                 foreach (var name in new[] { NativeFiles.Movies, NativeFiles.Shows })
                 {
@@ -91,7 +91,7 @@ public sealed class NativeLibraries(
 
                     if (DedicatedFolder(folders, path) is { } id)
                     {
-                        targets.Add(id);
+                        targets.Add((id, name));
                         providers.QueueRefresh(id, new MetadataRefreshOptions(directories)
                         {
                             ImageRefreshMode = MetadataRefreshMode.None
@@ -114,13 +114,15 @@ public sealed class NativeLibraries(
                 // images or re-running other metadata providers.
                 if (config.EnableNativeLibraries)
                 {
-                    foreach (var id in targets)
+                    foreach (var (id, folder) in targets)
                     {
-                        providers.QueueRefresh(id, new MetadataRefreshOptions(directories)
+                        QueueImages(id, RefreshPriority.Normal);
+                        if (folder == NativeFiles.Movies && files.MovieCount > 0)
                         {
-                            MetadataRefreshMode = MetadataRefreshMode.None,
-                            ImageRefreshMode = MetadataRefreshMode.FullRefresh
-                        }, RefreshPriority.Low);
+                            // NativeMetadata offers only the primary image on a
+                            // posterless movie. This pass fills secondary artwork.
+                            QueueImages(id, RefreshPriority.Low);
+                        }
                     }
                 }
             }
@@ -148,6 +150,13 @@ public sealed class NativeLibraries(
             var movies = files.MovieCount == 1 ? "1 movie" : $"{files.MovieCount} movies";
             var episodes = files.EpisodeCount == 1 ? "1 episode" : $"{files.EpisodeCount} episodes";
             return $"{movies} and {episodes}. " + (changed ? "Library scan queued." : "Libraries up to date.");
+
+            void QueueImages(Guid id, RefreshPriority priority)
+                => providers.QueueRefresh(id, new MetadataRefreshOptions(directories)
+                {
+                    MetadataRefreshMode = MetadataRefreshMode.None,
+                    ImageRefreshMode = MetadataRefreshMode.FullRefresh
+                }, priority);
 
             async Task<bool> EnsureLibrary(string folder, string name, CollectionTypeOptions type, int count)
             {

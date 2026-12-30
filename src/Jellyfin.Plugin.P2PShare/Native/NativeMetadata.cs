@@ -30,7 +30,15 @@ public sealed class NativeMetadata(NativeCatalog catalog, IMediaStreamRepository
         }
 
         var path = item is Series or Season ? Path.Combine(item.Path, NativeCatalog.ParentMarker) : item.Path;
-        return directoryService.GetFile(path) is { } file && file.LastWriteTimeUtc > item.DateLastRefreshed;
+        if (directoryService.GetFile(path) is not { } file)
+        {
+            return false;
+        }
+
+        // A restart or unavailable peer may have interrupted the image pass.
+        return file.LastWriteTimeUtc > item.DateLastRefreshed
+            || (!item.HasImage(ImageType.Primary) && catalog.Resolve(item.Path) is { } row
+                && OffersPoster(row.Item, item));
     }
 
     /// <inheritdoc />
@@ -67,9 +75,33 @@ public sealed class NativeMetadata(NativeCatalog catalog, IMediaStreamRepository
 
     /// <inheritdoc />
     public IEnumerable<ImageType> GetSupportedImages(BaseItem item)
-        => item is Movie or Series
-            ? [ImageType.Primary, ImageType.Backdrop, ImageType.Logo, ImageType.Thumb, ImageType.Banner]
-            : [ImageType.Primary];
+    {
+        if (item is not (Movie or Series))
+        {
+            return [ImageType.Primary];
+        }
+
+        // Jellyfin waits for every advertised image on one movie before it
+        // advances. Fill the poster grid before asking for logos and backdrops.
+        if (item is Movie && !item.HasImage(ImageType.Primary)
+            && catalog.Resolve(item.Path) is { } row && OffersPoster(row.Item, item))
+        {
+            return [ImageType.Primary];
+        }
+
+        return [ImageType.Primary, ImageType.Backdrop, ImageType.Logo, ImageType.Thumb, ImageType.Banner];
+    }
+
+    internal static bool OffersPoster(ManifestItem media, BaseItem item)
+        => item switch
+        {
+            Series => HasPrimary(media.SeriesMetadata?.ImageTags, media.SeriesImageTag),
+            Season => HasPrimary(media.SeasonMetadata?.ImageTags, media.SeasonImageTag),
+            _ => HasPrimary(media.ImageTags, media.PrimaryImageTag)
+        };
+
+    private static bool HasPrimary(Dictionary<string, string>? tags, string? fallback)
+        => !string.IsNullOrEmpty(tags?.GetValueOrDefault("Primary") ?? fallback);
 
     /// <inheritdoc />
     public async Task<DynamicImageResponse> GetImage(BaseItem item, ImageType type, CancellationToken cancellationToken)
@@ -96,7 +128,8 @@ public sealed class NativeMetadata(NativeCatalog catalog, IMediaStreamRepository
         // Let Jellyfin store the image locally. No URL bearing a token survives a restart.
         var client = clients.GetClient(peer);
         var format = type == ImageType.Logo ? "Png" : "Jpg";
-        var url = client.BuildUri($"/Items/{id}/Images/{type}?format={format}&maxWidth=1920&tag={Uri.EscapeDataString(tag)}");
+        var width = type == ImageType.Primary ? 780 : 1920;
+        var url = client.BuildUri($"/Items/{id}/Images/{type}?format={format}&maxWidth={width}&tag={Uri.EscapeDataString(tag)}");
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         request.Headers.TryAddWithoutValidation("Authorization", $"MediaBrowser Token=\"{peer.AccessToken}\"");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);

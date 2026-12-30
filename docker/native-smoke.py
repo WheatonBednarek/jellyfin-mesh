@@ -88,6 +88,7 @@ def fixtures():
     poster = movie / 'poster.jpg'
     if not poster.exists():
         run('ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'color=blue:size=160x240', '-frames:v', '1', str(poster))
+    shutil.copyfile(poster, movie / 'backdrop.jpg')
     shutil.copyfile(poster, season.parent / 'poster.jpg')
     return video
 
@@ -230,6 +231,9 @@ def exercise(state, video):
     status, _, artwork = wait_for('background poster fetch', lambda:
         req(receiver, f'/Items/{movie["Id"]}/Images/Primary', token=bt, raw=True))
     assert status == 200 and len(artwork) > 100
+    status, _, backdrop = wait_for('secondary artwork after posters', lambda:
+        req(receiver, f'/Items/{movie["Id"]}/Images/Backdrop/0', token=bt, raw=True))
+    assert status == 200 and len(backdrop) > 100
     before = {x['Name']: x['Id'] for x in found}
     sync2 = req(receiver, '/P2PShare/Sync', 'POST', token=bt)
     assert sync2['Peers'][0]['Success'], sync2

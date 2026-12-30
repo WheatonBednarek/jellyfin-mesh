@@ -19,6 +19,19 @@ public sealed class NativeLibraryTests : IDisposable
     public void Dispose() => Directory.Delete(_root, recursive: true);
 
     [Fact]
+    public void PosterAvailabilityUsesTheMatchingLevelAndOlderPeerFallback()
+    {
+        var item = new ManifestItem { PrimaryImageTag = "movie" };
+        Assert.True(NativeMetadata.OffersPoster(item, new Movie()));
+        Assert.False(NativeMetadata.OffersPoster(item, new MediaBrowser.Controller.Entities.TV.Series()));
+        item.PrimaryImageTag = null;
+        item.ImageTags["Backdrop"] = "landscape";
+        Assert.False(NativeMetadata.OffersPoster(item, new Movie()));
+        item.ImageTags["Primary"] = "poster";
+        Assert.True(NativeMetadata.OffersPoster(item, new Movie()));
+    }
+
+    [Fact]
     public void TargetOnlyTheDedicatedLibraryWithAUsableId()
     {
         var id = Guid.NewGuid();
