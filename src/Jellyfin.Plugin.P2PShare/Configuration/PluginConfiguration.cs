@@ -13,6 +13,9 @@ namespace Jellyfin.Plugin.P2PShare.Configuration;
 /// </remarks>
 public class PluginConfiguration : BasePluginConfiguration
 {
+    /// <summary>Gets or sets whether to index shared movies and shows in dedicated Jellyfin libraries.</summary>
+    public bool EnableNativeLibraries { get; set; }
+
     /// <summary>
     /// Gets or sets the absolute path of the media cache directory.
     /// </summary>

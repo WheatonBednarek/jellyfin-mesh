@@ -12,7 +12,6 @@ using Jellyfin.Plugin.P2PShare.Storage;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Drawing;
 using MediaBrowser.Controller.Library;
-using MediaBrowser.Model.Entities;
 using MediaBrowser.Controller.Persistence;
 using Microsoft.Extensions.Logging;
 
@@ -115,6 +114,7 @@ public sealed class ShareService
         ArgumentNullException.ThrowIfNull(configuration);
 
         var items = new List<ManifestItem>();
+        var parents = new Dictionary<Guid, ManifestParent>();
 
         foreach (var libraryId in ResolveSharedLibraries(configuration, grantedLibraryIds))
         {
@@ -148,7 +148,7 @@ public sealed class ShareService
                         continue;
                     }
 
-                    var manifestItem = await BuildItemAsync(batch[index], file, folder.Path, configuration, cancellationToken)
+                    var manifestItem = await BuildItemAsync(batch[index], file, folder.Path, configuration, parents, cancellationToken)
                         .ConfigureAwait(false);
                     items.Add(manifestItem);
                 }
@@ -224,12 +224,16 @@ public sealed class ShareService
         {
             // design-decisions §5: embedded subtitles only, and no sidecar sharing. A file that is
             // itself a subtitle is not a media item.
-            if (child is Video or MediaBrowser.Controller.Entities.Audio.Audio)
+            if ((child is Video or MediaBrowser.Controller.Entities.Audio.Audio)
+                && IsShareablePath(child.Path))
             {
                 yield return child;
             }
         }
     }
+
+    internal static bool IsShareablePath(string? path)
+        => !string.Equals(Path.GetExtension(path), ".strm", StringComparison.OrdinalIgnoreCase);
 
     private FileInfo? ReadFileInfo(string? path)
     {
@@ -255,6 +259,7 @@ public sealed class ShareService
         FileInfo info,
         string? libraryRoot,
         PluginConfiguration configuration,
+        Dictionary<Guid, ManifestParent> parents,
         CancellationToken cancellationToken)
     {
         var path = item.Path!;
@@ -265,6 +270,8 @@ public sealed class ShareService
         {
             ItemId = item.Id.ToString("N", CultureInfo.InvariantCulture),
             Name = item.Name ?? Path.GetFileNameWithoutExtension(path),
+            OriginalTitle = item.OriginalTitle,
+            Tagline = item.Tagline,
             ProductionYear = item.ProductionYear,
             RunTimeTicks = item.RunTimeTicks,
             Container = NormalizeContainer(info.Extension),
@@ -286,21 +293,22 @@ public sealed class ShareService
             ImageTags = BuildImageTags(item)
         };
 
-          if (item is MediaBrowser.Controller.Entities.TV.Episode episode)
-          {
-              manifestItem.SeriesName = episode.SeriesName;
-              manifestItem.ParentIndexNumber = episode.ParentIndexNumber;
-              manifestItem.IndexNumber = episode.IndexNumber;
+        if (item is MediaBrowser.Controller.Entities.TV.Episode episode)
+        {
+            manifestItem.SeriesName = episode.SeriesName;
+            manifestItem.ParentIndexNumber = episode.ParentIndexNumber;
+            manifestItem.IndexNumber = episode.IndexNumber;
+            manifestItem.IndexNumberEnd = episode.IndexNumberEnd;
 
-              // Series and season identity, plus their artwork tags.
-              //
-              // Jellyfin keeps a show's poster on the Series entity and a season's on the Season
-              // entity; an individual episode usually has neither. The receiving side groups
-              // episodes into synthetic series and season folders, so without these fields those
-              // folders have nothing to render and appear blank. Carrying the parent ids lets it
-              // address the peer's own artwork through the existing image proxy.
-              PopulateSeriesIdentity(episode, manifestItem);
-          }
+            // Series and season identity, plus their artwork tags.
+            //
+            // Jellyfin keeps a show's poster on the Series entity and a season's on the Season
+            // entity; an individual episode usually has neither. The receiving side groups
+            // episodes into synthetic series and season folders, so without these fields those
+            // folders have nothing to render and appear blank. Carrying the parent ids lets it
+            // address the peer's own artwork through the existing image proxy.
+            PopulateSeriesIdentity(episode, manifestItem, parents);
+        }
 
         // Cast and crew, so the peer's detail page has credits like a normal library item.
         manifestItem.People = BuildPeople(item);
@@ -393,11 +401,18 @@ public sealed class ShareService
                     RealFrameRate = stream.RealFrameRate,
                     BitDepth = stream.BitDepth,
                     PixelFormat = stream.PixelFormat,
+                    ColorRange = stream.ColorRange,
+                    ColorSpace = stream.ColorSpace,
+                    ColorTransfer = stream.ColorTransfer,
+                    ColorPrimaries = stream.ColorPrimaries,
                     IsInterlaced = stream.Type == MediaBrowser.Model.Entities.MediaStreamType.Video
                         ? stream.IsInterlaced : null,
                     ChannelLayout = stream.ChannelLayout,
                     Language = stream.Language,
                     IsDefault = stream.IsDefault,
+                    IsForced = stream.IsForced,
+                    IsHearingImpaired = stream.IsHearingImpaired,
+                    Title = stream.Title,
                     Width = stream.Width,
                     Height = stream.Height,
                     BitRate = stream.BitRate,
@@ -423,17 +438,6 @@ public sealed class ShareService
     };
 
     /// <summary>
-    /// Builds the artwork tag map advertised to peers.
-    /// </summary>
-    /// <param name="item">The item.</param>
-    /// <returns>Image type to tag.</returns>
-    /// <remarks>
-    /// Uses Jellyfin's own <c>IImageProcessor.GetImageCacheTag</c>, which is the same call
-    /// <c>DtoService</c> makes when it populates <c>ImageTags</c> for the API
-    /// (Emby.Server.Implementations/Dto/DtoService.cs:865). Deriving the tag by hand would drift
-    /// from what the image endpoint expects, and a mismatched tag is served as a 404.
-    /// </remarks>
-    /// <summary>
     /// Copies a series' and season's identity and artwork tags onto an episode's manifest entry.
     /// </summary>
     /// <param name="episode">The episode being published.</param>
@@ -452,7 +456,8 @@ public sealed class ShareService
     /// </remarks>
     private void PopulateSeriesIdentity(
         MediaBrowser.Controller.Entities.TV.Episode episode,
-        ManifestItem manifestItem)
+        ManifestItem manifestItem,
+        Dictionary<Guid, ManifestParent> parents)
     {
         try
         {
@@ -460,14 +465,16 @@ public sealed class ShareService
             if (series is not null)
             {
                 manifestItem.SeriesId = series.Id.ToString("N", CultureInfo.InvariantCulture);
-                manifestItem.SeriesImageTag = FirstImageTag(series, ImageType.Primary);
+                manifestItem.SeriesMetadata = GetParentMetadata(series, parents);
+                manifestItem.SeriesImageTag = manifestItem.SeriesMetadata.ImageTags.GetValueOrDefault("Primary");
             }
 
             var season = ResolveParent<MediaBrowser.Controller.Entities.TV.Season>(episode, episode.SeasonId);
             if (season is not null)
             {
                 manifestItem.SeasonId = season.Id.ToString("N", CultureInfo.InvariantCulture);
-                manifestItem.SeasonImageTag = FirstImageTag(season, ImageType.Primary);
+                manifestItem.SeasonMetadata = GetParentMetadata(season, parents);
+                manifestItem.SeasonImageTag = manifestItem.SeasonMetadata.ImageTags.GetValueOrDefault("Primary");
             }
         }
         catch (Exception ex)
@@ -475,6 +482,32 @@ public sealed class ShareService
             // Never let artwork bookkeeping remove a playable episode from the manifest.
             _logger.LogDebug(ex, "Could not resolve series identity for {Episode}", episode.Name);
         }
+    }
+
+    private ManifestParent GetParentMetadata(BaseItem item, Dictionary<Guid, ManifestParent> parents)
+    {
+        if (parents.TryGetValue(item.Id, out var cached))
+        {
+            return cached;
+        }
+
+        // Parent data repeats for every episode on the wire, so cap credits and build it once.
+        var metadata = new ManifestParent
+        {
+            Name = item.Name,
+            Overview = item.Overview,
+            ProductionYear = item.ProductionYear,
+            PremiereDate = item.PremiereDate,
+            Genres = item.Genres is { Length: > 0 } genres ? new List<string>(genres) : new List<string>(),
+            Studios = item.Studios is { Length: > 0 } studios ? new List<string>(studios) : new List<string>(),
+            OfficialRating = item.OfficialRating,
+            CommunityRating = item.CommunityRating,
+            ProviderIds = new Dictionary<string, string>(item.ProviderIds, StringComparer.OrdinalIgnoreCase),
+            ImageTags = BuildImageTags(item),
+            People = BuildPeople(item, 20)
+        };
+        parents[item.Id] = metadata;
+        return metadata;
     }
 
     /// <summary>
@@ -506,40 +539,16 @@ public sealed class ShareService
     }
 
     /// <summary>
-    /// Reads the cache tag for an item's first image of a given type.
+    /// Builds the artwork tag map advertised to peers.
     /// </summary>
-    /// <param name="item">The item holding the image.</param>
-    /// <param name="type">The image type.</param>
-    /// <returns>The tag, or null when the item has no such image.</returns>
-    private string? FirstImageTag(BaseItem item, ImageType type)
-    {
-        if (item.ImageInfos is not { Length: > 0 } images)
-        {
-            return null;
-        }
-
-        foreach (var image in images)
-        {
-            if (image.Type != type)
-            {
-                continue;
-            }
-
-            try
-            {
-                var tag = _imageProcessor.GetImageCacheTag(item, image);
-                return string.IsNullOrEmpty(tag) ? null : tag;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogDebug(ex, "Could not read the {Type} image tag for {Item}", type, item.Name);
-                return null;
-            }
-        }
-
-        return null;
-    }
-
+    /// <param name="item">The item.</param>
+    /// <returns>Image type to tag.</returns>
+    /// <remarks>
+    /// Uses Jellyfin's own <c>IImageProcessor.GetImageCacheTag</c>, which is the same call
+    /// <c>DtoService</c> makes when it populates <c>ImageTags</c> for the API
+    /// (Emby.Server.Implementations/Dto/DtoService.cs:865). Deriving the tag by hand would drift
+    /// from what the image endpoint expects, and a mismatched tag is served as a 404.
+    /// </remarks>
     private Dictionary<string, string> BuildImageTags(BaseItem item)
     {
         var tags = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -556,7 +565,7 @@ public sealed class ShareService
                 var tag = _imageProcessor.GetImageCacheTag(item, image);
                 if (!string.IsNullOrEmpty(tag))
                 {
-                    tags[image.Type.ToString()] = tag;
+                    tags.TryAdd(image.Type.ToString(), tag);
                 }
             }
             catch (Exception ex)
@@ -574,7 +583,7 @@ public sealed class ShareService
     /// </summary>
     /// <param name="item">The item.</param>
     /// <returns>The credits, already ordered for billing.</returns>
-    private List<ManifestPerson> BuildPeople(BaseItem item)
+    private List<ManifestPerson> BuildPeople(BaseItem item, int limit = int.MaxValue)
     {
         var people = new List<ManifestPerson>();
 
@@ -600,6 +609,10 @@ public sealed class ShareService
                     Role = person.Role,
                     SortOrder = person.SortOrder
                 });
+                if (people.Count >= limit)
+                {
+                    break;
+                }
             }
         }
         catch (Exception ex)

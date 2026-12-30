@@ -8,6 +8,7 @@ using Jellyfin.Plugin.P2PShare.Cache;
 using Jellyfin.Plugin.P2PShare.Configuration;
 using Jellyfin.Plugin.P2PShare.Manifest;
 using Jellyfin.Data.Enums;
+using Jellyfin.Plugin.P2PShare.Native;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Channels;
 using MediaBrowser.Controller.Entities;
@@ -26,9 +27,7 @@ namespace Jellyfin.Plugin.P2PShare.Channel;
 /// </summary>
 /// <remarks>
 /// <para>
-/// design-decisions §2 decision 1: remote items surface via <see cref="IChannel"/>, not virtual library
-/// items, so peer state never enters the local library database and a departed peer leaves no
-/// orphaned rows.
+/// The default view and the fallback for media outside the optional movies and shows libraries.
 /// </para>
 /// <para>
 /// design-decisions §6: the word "channel" never appears in the UI. <see cref="Name"/> renders as
@@ -135,7 +134,7 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback, IDisposable
 
     /// <inheritdoc />
     public string DataVersion => BrowseVersion(
-        Plugin.Instance?.Configuration.Peers ?? [], Interlocked.Read(ref _libraryRevision), _manifestCache.GetCatalogueVersion());
+        Plugin.Instance?.Configuration.Peers ?? [], Interlocked.Read(ref _libraryRevision), _manifestCache.GetCatalogueVersion() + Plugin.Instance?.Configuration.EnableNativeLibraries);
 
     // ChannelManager treats a cached folder as proof that the database already holds its
     // contents. Hiding, showing and hiding again within three hours must therefore use
@@ -193,7 +192,7 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback, IDisposable
     {
         try
         {
-            return Plugin.Instance?.Configuration.Peers.Any(p => p.Enabled) == true;
+            return Plugin.Instance?.Configuration is { } config && ChannelPeers(config).Any();
         }
         catch (Exception ex)
         {
@@ -378,11 +377,12 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback, IDisposable
     {
         var results = new List<(StoredManifestItem Entry, PeerConfig Peer)>();
 
-        foreach (var peer in configuration.Peers.Where(p => p.Enabled))
+        foreach (var peer in ChannelPeers(configuration))
         {
             foreach (var entry in _manifestCache.GetSeriesItems(peer.ResolvePeerId(), seriesName, seasonNumber))
             {
-                if (IsEpisode(entry.Item)
+                if ((!configuration.EnableNativeLibraries || !NativeCatalog.CanIndex(entry))
+                    && IsEpisode(entry.Item)
                     && string.Equals(SeriesNameOf(entry.Item), seriesName, StringComparison.Ordinal))
                 {
                     results.Add((entry, peer));
@@ -413,9 +413,13 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback, IDisposable
         }
     }
 
+    private IEnumerable<PeerConfig> ChannelPeers(PluginConfiguration config)
+        => config.Peers.Where(p => p.Enabled && (!config.EnableNativeLibraries
+            || _manifestCache.ChannelOnlyCount(p.ResolvePeerId()) > 0));
+
     private ChannelItemResult BuildTopLevel(PluginConfiguration configuration, InternalChannelItemQuery query)
     {
-        var peers = configuration.Peers.Where(p => p.Enabled).ToList();
+        var peers = ChannelPeers(configuration).ToList();
 
         // One peer: skip the pointless intermediate folder and show its items directly.
         if (peers.Count == 1)
@@ -436,10 +440,11 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback, IDisposable
     {
         var items = new List<ChannelItemInfo>();
 
-        foreach (var peer in configuration.Peers.Where(p => p.Enabled))
+        foreach (var peer in ChannelPeers(configuration))
         {
             var peerId = peer.ResolvePeerId();
-            var count = _manifestCache.GetPeerSummary(peerId).ItemCount;
+            var count = configuration.EnableNativeLibraries
+                ? _manifestCache.ChannelOnlyCount(peerId) : _manifestCache.GetPeerSummary(peerId).ItemCount;
 
             items.Add(new ChannelItemInfo
             {
@@ -467,7 +472,9 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback, IDisposable
         InternalChannelItemQuery query,
         bool supportsFolderType = false)
     {
-        var stored = _manifestCache.GetItemsForPeer(peerId);
+        var stored = configuration.EnableNativeLibraries
+            ? _manifestCache.GetCurrentItems(peerId).Where(row => !NativeCatalog.CanIndex(row)).ToArray()
+            : _manifestCache.GetItemsForPeer(peerId);
 
         var peer = configuration.Peers.FirstOrDefault(
             p => string.Equals(p.ResolvePeerId(), peerId, StringComparison.Ordinal));
@@ -993,16 +1000,23 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback, IDisposable
         // querying the raw id first missed every time and cost an extra SQLite round trip per
         // media-info resolution — which happens per item on a detail page.
         var bareId = StripMetadataSuffix(id);
-        var stored = _manifestCache.GetItem(bareId)
+        var stored = _manifestCache.GetPlaybackItem(bareId, Plugin.Instance?.Configuration.Peers ?? [])
+            ?? _manifestCache.GetItem(bareId)
             ?? (string.Equals(bareId, id, StringComparison.Ordinal) ? null : _manifestCache.GetItem(id));
         if (stored is null)
         {
             return Task.FromResult<IEnumerable<MediaSourceInfo>>(Array.Empty<MediaSourceInfo>());
         }
 
+        return Task.FromResult<IEnumerable<MediaSourceInfo>>(
+            [BuildSource(stored, _applicationHost.GetApiUrlForLocalAccess(), _streamTokens)]);
+    }
+
+    internal static MediaSourceInfo BuildSource(StoredManifestItem stored, string localUrl, StreamTokenService tokens)
+    {
         var item = stored.Item;
 
-        var source = new MediaSourceInfo
+        return new MediaSourceInfo
         {
             // MUST be a Guid. Clients echo this back as MediaSourceId, and Jellyfin parses it with
             // Guid.Parse for trickplay (DynamicHlsHelper.cs:337) and when resolving the source
@@ -1037,7 +1051,7 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback, IDisposable
             // of its own; without it ffmpeg gets 401 and playback dies. See StreamTokenService.
             Path = string.Create(
                 CultureInfo.InvariantCulture,
-                $"{_applicationHost.GetApiUrlForLocalAccess()}/P2PShare/Stream/{stored.CacheKey}?streamToken={Uri.EscapeDataString(_streamTokens.Issue(stored.CacheKey))}"),
+                $"{localUrl}/P2PShare/Stream/{stored.CacheKey}?streamToken={Uri.EscapeDataString(tokens.Issue(stored.CacheKey))}"),
 
             RunTimeTicks = item.RunTimeTicks,
 
@@ -1046,13 +1060,11 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback, IDisposable
 
             // Advertise the real size so the client's seek bar and buffering logic are sane.
             Size = item.SizeBytes,
-            MediaStreams = item.MediaStreams.Select(ToMediaStream).ToList()
+            MediaStreams = item.MediaStreams.Where(s => !s.IsExternal).Select(ToMediaStream).ToList()
         };
-
-        return Task.FromResult<IEnumerable<MediaSourceInfo>>(new[] { source });
     }
 
-    private static MediaStream ToMediaStream(ManifestStream stream)
+    internal static MediaStream ToMediaStream(ManifestStream stream)
     {
         var type = stream.Type switch
         {
@@ -1074,6 +1086,13 @@ public class PeerChannel : IChannel, IRequiresMediaInfoCallback, IDisposable
             RealFrameRate = stream.RealFrameRate,
             BitDepth = stream.BitDepth,
             PixelFormat = stream.PixelFormat,
+            ColorRange = stream.ColorRange,
+            ColorSpace = stream.ColorSpace,
+            ColorTransfer = stream.ColorTransfer,
+            ColorPrimaries = stream.ColorPrimaries,
+            IsForced = stream.IsForced,
+            IsHearingImpaired = stream.IsHearingImpaired,
+            Title = stream.Title,
             IsInterlaced = stream.IsInterlaced ?? false,
             ChannelLayout = stream.ChannelLayout,
             Language = stream.Language,

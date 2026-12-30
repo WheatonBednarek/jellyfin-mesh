@@ -117,11 +117,13 @@ public class StreamProxyController : ControllerBase
         }
 
         // A transcoder (ffmpeg) fetches this URL itself, with no session, so it cannot satisfy
-        // [Authorize]. It carries a single-item token instead (see StreamTokenService). A normal
-        // authenticated user still works through the attribute.
+        // [Authorize]. It carries a single-item token instead (see StreamTokenService). In channel-only
+        // mode we also accept a Jellyfin session for backwards compatibility.
         var authenticated = User?.Identity?.IsAuthenticated == true;
 
-        if (!authenticated)
+        // Native libraries can have different user grants. Knowing a cache key and
+        // having any Jellyfin account must never substitute for an issued playback URL.
+        if (!authenticated || Configuration.EnableNativeLibraries)
         {
             if (!_streamTokens.Validate(cacheKey, streamToken, out var reason))
             {
@@ -134,7 +136,8 @@ public class StreamProxyController : ControllerBase
             }
         }
 
-        var stored = _manifestCache.GetItem(cacheKey);
+        var stored = _manifestCache.GetPlaybackItem(cacheKey, Configuration.Peers)
+            ?? _manifestCache.GetItem(cacheKey);
 
         // A completed cache file must keep working even if the peer never returns
         // (design-decisions §5.2: stale, not deleted). So resolve a local copy first.

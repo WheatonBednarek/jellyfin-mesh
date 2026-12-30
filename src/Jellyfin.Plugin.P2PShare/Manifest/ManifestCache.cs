@@ -22,6 +22,12 @@ public sealed class ManifestCache
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     private readonly StateStore _stateStore;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _fallbackCounts = new();
+
+    // Jellyfin checks channel visibility for every user view. Count once per snapshot.
+    internal int ChannelOnlyCount(string peerId)
+        => _fallbackCounts.GetOrAdd(peerId, id => GetCurrentItems(id).Count(row => !Native.NativeCatalog.CanIndex(row)));
+
     private readonly ILogger<ManifestCache> _logger;
 
     /// <summary>
@@ -172,6 +178,7 @@ public sealed class ManifestCache
         }
 
         transaction.Commit();
+        _fallbackCounts.TryRemove(peerServerId, out _);
 
         if (stored != document.Items.Count)
         {
@@ -236,6 +243,56 @@ public sealed class ManifestCache
             + "FROM manifest_item WHERE peer_server_id = $peer "
             + "ORDER BY name COLLATE NOCASE, cache_key",
             command => command.Parameters.AddWithValue("$peer", peerServerId));
+
+    internal int CurrentCount(string peerId)
+    {
+        using var connection = _stateStore.OpenConnection();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT item_count FROM peer_state WHERE server_id = $peer";
+        command.Parameters.AddWithValue("$peer", peerId);
+        return Convert.ToInt32(command.ExecuteScalar(), CultureInfo.InvariantCulture);
+    }
+
+    // A replacement stamps every accepted row with the same timestamp, even on pre-upgrade
+    // databases. A 304 updates last_sync_at only. An explicit empty manifest has no current rows.
+    internal IReadOnlyList<StoredManifestItem> GetCurrentItems(string peerId)
+        => Query(
+            """
+            SELECT cache_key, peer_server_id, peer_item_id, name, kind, size_bytes, payload_json, last_seen_at
+            FROM manifest_item
+            WHERE peer_server_id = $peer
+              AND (SELECT item_count FROM peer_state WHERE server_id = $peer) > 0
+              AND last_seen_at = (SELECT MAX(last_seen_at) FROM manifest_item WHERE peer_server_id = $peer)
+            ORDER BY peer_item_id, cache_key
+            """,
+            command => command.Parameters.AddWithValue("$peer", peerId));
+
+    // A disabled or stale peer can sort before the peer currently advertising this file.
+    // Prefer a live grant in configured order, retaining the old lookup for offline cache use.
+    internal StoredManifestItem? GetPlaybackItem(string key, IEnumerable<PeerConfig> peers)
+    {
+        var ids = peers.Where(p => p.Enabled).Select(p => p.ResolvePeerId()).ToArray();
+        if (ids.Length == 0)
+        {
+            return null;
+        }
+
+        return Query(
+            """
+            SELECT m.cache_key, m.peer_server_id, m.peer_item_id, m.name, m.kind, m.size_bytes, m.payload_json, m.last_seen_at
+            FROM json_each($peers) AS p
+            JOIN manifest_item AS m ON m.peer_server_id = p.value AND m.cache_key = $key
+            JOIN peer_state AS s ON s.server_id = m.peer_server_id
+            WHERE s.item_count > 0 AND m.last_seen_at =
+                (SELECT MAX(last_seen_at) FROM manifest_item WHERE peer_server_id = m.peer_server_id)
+            ORDER BY s.reachable DESC, p.key LIMIT 1
+            """,
+            command =>
+            {
+                command.Parameters.AddWithValue("$peers", JsonSerializer.Serialize(ids));
+                command.Parameters.AddWithValue("$key", key);
+            }).FirstOrDefault();
+    }
 
     internal IReadOnlyList<StoredManifestItem> GetItemsByKeys(IEnumerable<string> keys, IEnumerable<string> peers)
         => Query(

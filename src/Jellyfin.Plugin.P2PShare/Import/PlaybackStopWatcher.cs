@@ -4,7 +4,9 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.P2PShare.Configuration;
-using Jellyfin.Plugin.P2PShare.Import;
+using Jellyfin.Plugin.P2PShare.Native;
+using Jellyfin.Plugin.P2PShare.Cache;
+using Jellyfin.Plugin.P2PShare.Channel;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Session;
 using Microsoft.Extensions.Hosting;
@@ -28,6 +30,7 @@ namespace Jellyfin.Plugin.P2PShare.Import;
 /// </remarks>
 public class PlaybackStopWatcher : IHostedService, IDisposable
 {
+    private readonly NativeCatalog _catalog;
     private readonly ISessionManager _sessionManager;
     private readonly ImportService _importService;
     private readonly ILogger<PlaybackStopWatcher> _logger;
@@ -45,10 +48,12 @@ public class PlaybackStopWatcher : IHostedService, IDisposable
     /// <param name="importService">Import service.</param>
     /// <param name="logger">Logger.</param>
     public PlaybackStopWatcher(
+        NativeCatalog catalog,
         ISessionManager sessionManager,
         ImportService importService,
         ILogger<PlaybackStopWatcher> logger)
     {
+        _catalog = catalog;
         _sessionManager = sessionManager;
         _importService = importService;
         _logger = logger;
@@ -106,21 +111,19 @@ public class PlaybackStopWatcher : IHostedService, IDisposable
             }
 
             var path = e.Item?.Path;
-            if (string.IsNullOrEmpty(path))
+            var cacheKey = _catalog.Resolve(path)?.CacheKey;
+            if (cacheKey is null && e.Item?.ChannelId != Guid.Empty && e.Item?.ExternalId is { } externalId)
             {
-                return;
+                cacheKey = PeerChannel.StripMetadataSuffix(externalId);
             }
 
-            // Extract the cache key from our own stream path: /P2PShare/Stream/{cacheKey}
             const string marker = "/P2PShare/Stream/";
-            var index = path.IndexOf(marker, StringComparison.Ordinal);
-            if (index < 0)
+            if (cacheKey is null && path?.IndexOf(marker, StringComparison.Ordinal) is >= 0 and var index)
             {
-                return;
+                cacheKey = path[(index + marker.Length)..].Split('?', 2)[0].Trim('/');
             }
 
-            var cacheKey = path[(index + marker.Length)..].Trim('/');
-            if (string.IsNullOrEmpty(cacheKey))
+            if (cacheKey is null || !CacheStore.IsWellFormedCacheKey(cacheKey))
             {
                 return;
             }

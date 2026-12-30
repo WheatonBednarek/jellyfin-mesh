@@ -5,6 +5,8 @@ using Jellyfin.Plugin.P2PShare.Channel;
 using Jellyfin.Plugin.P2PShare.Import;
 using Jellyfin.Plugin.P2PShare.Manifest;
 using Jellyfin.Plugin.P2PShare.Peers;
+using Jellyfin.Plugin.P2PShare.Native;
+using MediaBrowser.Controller.Library;
 using Jellyfin.Plugin.P2PShare.Storage;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller;
@@ -99,8 +101,25 @@ public class ServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<IChannel>(sp => sp.GetRequiredService<PeerChannel>());
         serviceCollection.AddSingleton<IRequiresMediaInfoCallback>(sp => sp.GetRequiredService<PeerChannel>());
 
+        serviceCollection.AddSingleton<ClientStreamFilter>();
+        serviceCollection.Configure<MvcOptions>(options => options.Filters.AddService<ClientStreamFilter>());
         serviceCollection.AddSingleton<SharedQualityFilter>();
         serviceCollection.Configure<MvcOptions>(options => options.Filters.AddService<SharedQualityFilter>());
+
+        serviceCollection.AddSingleton<NativeCatalog>();
+        serviceCollection.AddSingleton<NativeLibraries>();
+
+        // ApplicationHost registers the server singleton before plugins. Keep DI responsible
+        // for its lifetime and only wrap that known registration shape.
+        var original = serviceCollection.LastOrDefault(d => d.ServiceType == typeof(IMediaSourceManager));
+        if (original?.ImplementationType is { } implementation && original.Lifetime == ServiceLifetime.Singleton)
+        {
+            serviceCollection.Remove(original);
+            serviceCollection.AddSingleton(implementation);
+            serviceCollection.AddSingleton<IMediaSourceManager>(sp => new NativeSources(
+                (IMediaSourceManager)sp.GetRequiredService(implementation),
+                sp.GetRequiredService<NativeCatalog>(), applicationHost, sp.GetRequiredService<StreamTokenService>()));
+        }
 
         // Background work.
         serviceCollection.AddHostedService<PlaybackStopWatcher>();

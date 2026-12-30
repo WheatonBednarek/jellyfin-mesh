@@ -96,7 +96,7 @@ public class ImageProxyController : ControllerBase
         // Jellyfin fetches this URL itself, so the caller is not a browser with a session.
         var authenticated = User?.Identity?.IsAuthenticated == true;
 
-        if (!authenticated)
+        if (!authenticated || Plugin.Instance?.Configuration.EnableNativeLibraries == true)
         {
             // The token must authorise the resource ACTUALLY fetched: this peer, this item, this
             // image type. Validating it against a caller-supplied cacheKey query parameter proved

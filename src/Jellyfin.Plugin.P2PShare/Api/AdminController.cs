@@ -9,6 +9,7 @@ using Jellyfin.Plugin.P2PShare.Configuration;
 using Jellyfin.Plugin.P2PShare.Import;
 using Jellyfin.Plugin.P2PShare.Manifest;
 using Jellyfin.Plugin.P2PShare.Peers;
+using Jellyfin.Plugin.P2PShare.Native;
 using Jellyfin.Plugin.P2PShare.Storage;
 using MediaBrowser.Common.Api;
 using Microsoft.AspNetCore.Authorization;
@@ -31,6 +32,7 @@ namespace Jellyfin.Plugin.P2PShare.Api;
 [Route("P2PShare")]
 public class AdminController : ControllerBase
 {
+    private readonly NativeLibraries _libraries;
     private readonly ManifestService _manifestService;
     private readonly ManifestCache _manifestCache;
     private readonly CacheStore _cacheStore;
@@ -50,6 +52,7 @@ public class AdminController : ControllerBase
     /// <param name="stateStore">State database.</param>
     /// <param name="logger">Logger.</param>
     public AdminController(
+        NativeLibraries libraries,
         ManifestService manifestService,
         ManifestCache manifestCache,
         CacheStore cacheStore,
@@ -58,6 +61,7 @@ public class AdminController : ControllerBase
         StateStore stateStore,
         ILogger<AdminController> logger)
     {
+        _libraries = libraries;
         _manifestService = manifestService;
         _manifestCache = manifestCache;
         _cacheStore = cacheStore;
@@ -131,7 +135,8 @@ public class AdminController : ControllerBase
             try
             {
                 var ok = await _manifestService.SyncPeerAsync(peer, cancellationToken).ConfigureAwait(false);
-                var count = _manifestCache.GetPeerSummary(id).ItemCount;
+                id = peer.ResolvePeerId();
+                var count = _manifestCache.CurrentCount(id);
 
                 results.Add(new PeerSyncResult
                 {
@@ -156,7 +161,7 @@ public class AdminController : ControllerBase
                     Name = name,
                     ServerId = id,
                     Success = false,
-                    ItemCount = _manifestCache.GetPeerSummary(id).ItemCount,
+                    ItemCount = _manifestCache.CurrentCount(id),
 
                     // A classified message, never ex.Message: raw exception text from the HTTP
                     // stack carries absolute filesystem paths, internal hostnames and ports into
@@ -166,7 +171,8 @@ public class AdminController : ControllerBase
             }
         }
 
-        return new SyncResponse { Peers = results };
+        var message = await _libraries.SyncAsync(configuration, cancellationToken).ConfigureAwait(false);
+        return new SyncResponse { Peers = results, Libraries = message };
     }
 
     /// <summary>
@@ -191,7 +197,7 @@ public class AdminController : ControllerBase
                 ServerId = id,
                 Enabled = peer.Enabled,
                 HasToken = !string.IsNullOrEmpty(peer.AccessToken),
-                ItemCount = summary.ItemCount,
+                ItemCount = _manifestCache.CurrentCount(id),
                 LastItemSeenUtc = summary.LastItemSeenUtc,
                 LastSyncUtc = summary.LastSyncUtc
             });
@@ -373,6 +379,9 @@ public class SyncResponse
 {
     /// <summary>Gets or sets the per-peer outcomes.</summary>
     public List<PeerSyncResult> Peers { get; set; } = new();
+
+    /// <summary>Gets or sets the native library refresh result.</summary>
+    public string? Libraries { get; set; }
 }
 
 /// <summary>Outcome for a single peer.</summary>

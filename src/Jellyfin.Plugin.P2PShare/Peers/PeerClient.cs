@@ -52,7 +52,10 @@ public sealed class PeerClient : IDisposable
     {
         ArgumentException.ThrowIfNullOrEmpty(relativePath);
 
-        return new Uri(BuildBaseUri(), relativePath);
+        // An absolute path passed to new Uri(base, path) drops Jellyfin's reverse-proxy prefix.
+        // Join under the validated authority, even for a path beginning with two slashes.
+        var root = BuildBaseUri().GetLeftPart(UriPartial.Path).TrimEnd('/');
+        return new Uri(root + "/" + relativePath.TrimStart('/'), UriKind.Absolute);
     }
 
     /// <summary>

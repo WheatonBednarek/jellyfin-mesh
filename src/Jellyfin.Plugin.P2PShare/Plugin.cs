@@ -38,8 +38,7 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
 
     /// <inheritdoc />
     public override string Description =>
-        "Share media between independent Jellyfin instances: browse a peer's granted libraries "
-        + "as a channel, play items by downloading-while-streaming, and cache them locally.";
+        "Browse shared movies and shows in Jellyfin, stream on demand and keep completed files locally.";
 
     /// <inheritdoc />
     public override Guid Id => Guid.Parse("7f3a1c62-9d84-4b21-8e57-2c6d0f9a4b13");

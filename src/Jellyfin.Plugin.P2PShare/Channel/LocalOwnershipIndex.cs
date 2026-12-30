@@ -25,7 +25,8 @@ internal sealed class LocalOwnershipIndex
         IEnumerable<ManifestItem> remoteItems,
         Func<InternalItemsQuery, IReadOnlyList<BaseItem>> query,
         IEnumerable<string> importedPaths,
-        Func<string, BaseItem?> findByPath)
+        Func<string, BaseItem?> findByPath,
+        Func<string?, bool>? excluded = null)
     {
         var remotes = new List<ManifestItem>();
         foreach (var item in remoteItems)
@@ -99,7 +100,10 @@ internal sealed class LocalOwnershipIndex
             {
                 if (findByPath(path) is { } local)
                 {
-                    Add(local);
+                    if (excluded?.Invoke(local.Path) != true)
+                    {
+                        Add(local);
+                    }
                 }
             }
         }
@@ -119,7 +123,10 @@ internal sealed class LocalOwnershipIndex
                 var page = query(request);
                 foreach (var local in page)
                 {
-                    Add(local);
+                    if (excluded?.Invoke(local.Path) != true)
+                    {
+                        Add(local);
+                    }
                 }
 
                 if (page.Count < PageSize || remotes.All(item => Find(item) is not null))

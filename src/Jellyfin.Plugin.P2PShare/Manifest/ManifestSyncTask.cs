@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using Jellyfin.Plugin.P2PShare.Configuration;
 using Jellyfin.Plugin.P2PShare.Manifest;
 using Jellyfin.Plugin.P2PShare.Storage;
+using Jellyfin.Plugin.P2PShare.Native;
 using MediaBrowser.Model.Tasks;
 using Microsoft.Extensions.Logging;
 
@@ -19,6 +20,7 @@ namespace Jellyfin.Plugin.P2PShare.Manifest;
 /// </remarks>
 public class ManifestSyncTask : IScheduledTask
 {
+    private readonly NativeLibraries _libraries;
     private readonly ManifestService _manifestService;
     private readonly ILogger<ManifestSyncTask> _logger;
     private readonly SingleRunGuard _runGuard = new();
@@ -28,8 +30,9 @@ public class ManifestSyncTask : IScheduledTask
     /// </summary>
     /// <param name="manifestService">Manifest service.</param>
     /// <param name="logger">Logger.</param>
-    public ManifestSyncTask(ManifestService manifestService, ILogger<ManifestSyncTask> logger)
+    public ManifestSyncTask(NativeLibraries libraries, ManifestService manifestService, ILogger<ManifestSyncTask> logger)
     {
+        _libraries = libraries;
         _manifestService = manifestService;
         _logger = logger;
     }
@@ -65,6 +68,7 @@ public class ManifestSyncTask : IScheduledTask
         using (scope)
         {
             await _manifestService.SyncAllAsync(configuration, progress, cancellationToken).ConfigureAwait(false);
+            await _libraries.SyncAsync(configuration, cancellationToken).ConfigureAwait(false);
         }
     }
 

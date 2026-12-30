@@ -29,6 +29,9 @@ public sealed class ManifestService
     private static readonly System.Text.Json.JsonSerializerOptions JsonOptions =
         new(System.Text.Json.JsonSerializerDefaults.Web);
 
+    // A scheduled and a dashboard sync can overlap. Concurrent logins on the same
+    // Jellyfin device invalidate each other's tokens.
+    private readonly SemaphoreSlim _sync = new(1, 1);
     private readonly PeerAuthenticator _authenticator;
     private readonly PeerClientFactory _clientFactory;
     private readonly ManifestCache _cache;
@@ -114,6 +117,28 @@ public sealed class ManifestService
     {
         ArgumentNullException.ThrowIfNull(peer);
 
+        await _sync.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            // The streaming client has no body timeout. Catalogue and login requests
+            // need one so a stalled peer cannot indefinitely block everyone else.
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromMinutes(3));
+            return await PullAsync(peer, timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            await _cache.MarkUnreachableAsync(peer.ResolvePeerId(), "sync timed out").ConfigureAwait(false);
+            return false;
+        }
+        finally
+        {
+            _sync.Release();
+        }
+    }
+
+    private async Task<bool> PullAsync(PeerConfig peer, CancellationToken cancellationToken)
+    {
         var peerId = peer.ResolvePeerId();
 
         if (string.IsNullOrWhiteSpace(peer.BaseUrl))
@@ -133,6 +158,7 @@ public sealed class ManifestService
             }
         }
 
+        peerId = peer.ResolvePeerId();
         var client = _clientFactory.GetClient(peer);
         using var request = new HttpRequestMessage(HttpMethod.Get, client.BuildUri("/P2PShare/Manifest"));
         ApplyAuth(request, peer);
@@ -185,7 +211,7 @@ public sealed class ManifestService
                 .SendAsync(retry, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
                 .ConfigureAwait(false);
 
-            return await HandleManifestResponseAsync(peer, peerId, retryResponse, cancellationToken)
+            return await HandleManifestResponseAsync(peer, peer.ResolvePeerId(), retryResponse, cancellationToken)
                 .ConfigureAwait(false);
         }
 

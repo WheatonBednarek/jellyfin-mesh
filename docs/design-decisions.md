@@ -32,7 +32,7 @@ Do not re-litigate these without a good reason; they were each decided deliberat
 
 | # | Decision | Detail |
 |---|---|---|
-| 1 | **Remote items surface via `IChannel`** | Not virtual library items. Keeps peer state out of the local library DB. |
+| 1 | **Choose a receiving view** | Keep `IChannel` for existing installs and unsupported kinds. Optionally index metadata-only movie and TV libraries for clients that omit channels. |
 | 2 | **Reuse existing Jellyfin APIs wherever possible** | Only **two** endpoints are genuinely new (see §5). |
 | 3 | **Grant an existing library directly** | `UserPolicy.EnabledFolders` takes library GUIDs. Create a new library *only* to share a subset. |
 | 4 | **One non-admin user per peer** | Because API keys can't be scoped. |
@@ -43,7 +43,7 @@ Do not re-litigate these without a good reason; they were each decided deliberat
 | 9 | **No prefetch** | Nothing is fetched except in response to a play. |
 | 10 | **No cache encryption** | Rejected. |
 | 11 | **Import by publishing into the library** | Triggered on playback-stop + a nightly sweep (see §5). Superseded the original hardlink design — see the note in §5. |
-| 12 | **Duplicates show twice** | Local and remote copies are separate entries. Optional "you may already own this" badge via `ProviderIds` matching. **Never** auto-hide. |
+| 12 | **Per-peer duplicate handling** | Preserve existing preferences. New dashboard peers start with hiding selected. |
 
 ## 3. Verified constraints — these are not negotiable
 
@@ -220,13 +220,25 @@ full disk.
 
 ### 5.4 Duplicates
 
-Local and remote copies are **separate entries**, both visible. Optional convenience: match remote
-items against local ones via `ProviderIds` and show a **"you may already own this"** badge, with an
-opt-in per-peer "hide items I already own" filter defaulting **off**.
+Local and remote entries keep separate identities. Matching uses title-specific provider IDs
+and a conservative title/year or episode fallback. The per-peer setting controls visibility.
+A managed shortcut is excluded from ownership checks so it cannot hide itself on the next sync.
 
-Never auto-hide or auto-merge. Matching is heuristic (different cuts share a TMDb ID; files can be
-mistagged), and hiding a genuinely unavailable item is worse than showing a duplicate. Content-hash
-cache keys still dedupe the *bytes* — two entries, one file on disk.
+### 5.5 Standard libraries on Jellyfin 12.4
+
+Clients that skip channels need ordinary Movie, Series, Season and Episode records.
+Sync writes NFO metadata and comment-only shortcuts in a private, plugin-owned tree.
+Jellyfin indexes them with its normal scanner. The shortcut path depends on peer identity
+and item ID, so a plot edit does not create another watch-history entry. A root marker
+keeps `Folder.IsLibraryFolderAccessible` true when the last title goes away.
+
+`MediaSourceManager.GetPlaybackMediaSources` forces a remote probe for every .strm
+before asking dynamic providers and retains the original static source. The plugin
+wraps Jellyfin's singleton and handles only its own markers. It provides exact stream
+indices, the native item ID, a fresh signed HTTP URL and the user's playback permissions.
+The client response filter publishes the request-facing origin and base path for signed
+sources. This matters when ffmpeg can reach an internal container IP but the browser cannot.
+Check these integration points and run `docker/native-smoke.py` on any server upgrade.
 
 ## 6. Decisions already made — don't redo this thinking
 

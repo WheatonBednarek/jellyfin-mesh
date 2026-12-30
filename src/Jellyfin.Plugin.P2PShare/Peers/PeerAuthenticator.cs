@@ -78,10 +78,8 @@ public sealed class PeerAuthenticator
                 config.DeviceId);
         }
 
-        var http = _httpClientFactory.CreateClient(PeerClientFactory.HttpClientName);
-
         // Route through PeerClient so the scheme allowlist applies before credentials are sent.
-        var client = new PeerClient(config, _httpClientFactory.CreateClient(PeerClientFactory.HttpClientName));
+        using var client = new PeerClient(config, _httpClientFactory.CreateClient(PeerClientFactory.HttpClientName));
 
         Uri authenticateUri;
         try
@@ -113,7 +111,7 @@ public sealed class PeerAuthenticator
 
         try
         {
-            using var response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            using var response = await client.Http.SendAsync(request, cancellationToken).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
                 _logger.LogWarning(
@@ -132,6 +130,22 @@ public sealed class PeerAuthenticator
             {
                 _logger.LogWarning("Peer {Peer} returned no access token", Describe(config));
                 return false;
+            }
+
+            // Jellyfin returns its stable identity on login. A manual ID remains authoritative.
+            // Never let one peer claim another configured peer's manifest or credentials.
+            if (string.IsNullOrWhiteSpace(config.ServerId)
+                && Guid.TryParseExact(payload?.ServerId, "N", out var serverId))
+            {
+                var id = serverId.ToString("N");
+                if (Plugin.Instance?.Configuration.Peers.Any(other => !ReferenceEquals(other, config)
+                    && string.Equals(other.ServerId, id, StringComparison.OrdinalIgnoreCase)) == true)
+                {
+                    _logger.LogWarning("This peer server is already configured");
+                    return false;
+                }
+
+                config.ServerId = id;
             }
 
             config.AccessToken = token;
@@ -171,6 +185,8 @@ public sealed class PeerAuthenticator
 
     private sealed class AuthResult
     {
+        public string? ServerId { get; set; }
+
         public string? AccessToken { get; set; }
 
         public UserDto? User { get; set; }

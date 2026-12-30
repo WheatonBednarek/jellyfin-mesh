@@ -137,6 +137,7 @@ public sealed class StateStore : IDisposable
                     PRIMARY KEY (peer_server_id, cache_key)
                 );
                 CREATE INDEX IF NOT EXISTS ix_manifest_peer ON manifest_item(peer_server_id);
+                CREATE INDEX IF NOT EXISTS ix_manifest_snapshot ON manifest_item(peer_server_id, last_seen_at);
                 CREATE INDEX IF NOT EXISTS ix_manifest_item ON manifest_item(peer_server_id, peer_item_id);
 
                 -- Local byte cache. state is one of absent|partial|complete|corrupt.

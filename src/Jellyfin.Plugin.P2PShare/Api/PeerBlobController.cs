@@ -104,7 +104,7 @@ public class PeerBlobController : ControllerBase
         }
 
         var item = _libraryManager.GetItemById(id);
-        if (item is null)
+        if (item is null || !Manifest.ShareService.IsShareablePath(item.Path))
         {
             return NotFound("No such item.");
         }

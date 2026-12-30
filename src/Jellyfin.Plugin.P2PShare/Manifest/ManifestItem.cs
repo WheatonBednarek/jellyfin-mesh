@@ -23,6 +23,12 @@ public class ManifestItem
     /// </summary>
     public string Name { get; set; } = string.Empty;
 
+    /// <summary>Gets or sets the original title.</summary>
+    public string? OriginalTitle { get; set; }
+
+    /// <summary>Gets or sets the tagline.</summary>
+    public string? Tagline { get; set; }
+
     /// <summary>
     /// Gets or sets the production year, used for naming on import.
     /// </summary>
@@ -88,6 +94,15 @@ public class ManifestItem
     /// Gets or sets the episode number.
     /// </summary>
     public int? IndexNumber { get; set; }
+
+    /// <summary>Gets or sets the last episode number in a multi-episode file.</summary>
+    public int? IndexNumberEnd { get; set; }
+
+    /// <summary>Gets or sets the resolved series metadata, when available.</summary>
+    public ManifestParent? SeriesMetadata { get; set; }
+
+    /// <summary>Gets or sets the resolved season metadata, when available.</summary>
+    public ManifestParent? SeasonMetadata { get; set; }
 
     /// <summary>
     /// Gets or sets the content identity.
@@ -207,6 +222,33 @@ public class ManifestItem
         new(StringComparer.OrdinalIgnoreCase);
 }
 
+/// <summary>Metadata for a resolved series or season.</summary>
+public class ManifestParent
+{
+    /// <summary>Gets or sets the name.</summary>
+    public string? Name { get; set; }
+    /// <summary>Gets or sets the overview.</summary>
+    public string? Overview { get; set; }
+    /// <summary>Gets or sets the production year.</summary>
+    public int? ProductionYear { get; set; }
+    /// <summary>Gets or sets the premiere date.</summary>
+    public DateTime? PremiereDate { get; set; }
+    /// <summary>Gets or sets the genres.</summary>
+    public System.Collections.Generic.List<string> Genres { get; set; } = new();
+    /// <summary>Gets or sets the studios.</summary>
+    public System.Collections.Generic.List<string> Studios { get; set; } = new();
+    /// <summary>Gets or sets the official rating.</summary>
+    public string? OfficialRating { get; set; }
+    /// <summary>Gets or sets the community rating.</summary>
+    public float? CommunityRating { get; set; }
+    /// <summary>Gets or sets provider identifiers.</summary>
+    public System.Collections.Generic.Dictionary<string, string> ProviderIds { get; set; } = new();
+    /// <summary>Gets or sets artwork tags.</summary>
+    public System.Collections.Generic.Dictionary<string, string> ImageTags { get; set; } = new();
+    /// <summary>Gets or sets the leading credits.</summary>
+    public System.Collections.Generic.List<ManifestPerson> People { get; set; } = new();
+}
+
 /// <summary>
 /// A credited person, carried so the detail page has cast and crew.
 /// </summary>
@@ -272,6 +314,15 @@ public class ManifestStream
     /// <summary>Gets or sets the pixel format, when known.</summary>
     public string? PixelFormat { get; set; }
 
+    /// <summary>Gets or sets the color range.</summary>
+    public string? ColorRange { get; set; }
+    /// <summary>Gets or sets the color space.</summary>
+    public string? ColorSpace { get; set; }
+    /// <summary>Gets or sets the color transfer.</summary>
+    public string? ColorTransfer { get; set; }
+    /// <summary>Gets or sets the color primaries.</summary>
+    public string? ColorPrimaries { get; set; }
+
     /// <summary>Gets or sets a value indicating whether the stream is interlaced, when known.</summary>
     public bool? IsInterlaced { get; set; }
 
@@ -287,6 +338,13 @@ public class ManifestStream
     /// Gets or sets a value indicating whether this is the default stream.
     /// </summary>
     public bool IsDefault { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether the stream is forced.</summary>
+    public bool IsForced { get; set; }
+    /// <summary>Gets or sets a value indicating whether the stream is hearing impaired.</summary>
+    public bool IsHearingImpaired { get; set; }
+    /// <summary>Gets or sets the stream title.</summary>
+    public string? Title { get; set; }
 
     /// <summary>
     /// Gets or sets the width, for video streams.
