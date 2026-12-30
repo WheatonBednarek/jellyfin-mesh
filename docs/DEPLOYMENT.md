@@ -97,7 +97,7 @@ Give the peer the server URL and dedicated username and password privately.
 
 ### 5. Configure the peer
 
-On each side, add a peer with:
+On the receiver, open **Connections** and add a server with the following fields.
 
 | Field | Value |
 |---|---|
@@ -108,13 +108,13 @@ On each side, add a peer with:
 | Hide items already in my library | Optional. Hides local matches from this peer and skips seasons with no remaining episodes. |
 
 Include the server base path in its URL. The plugin derives a stable device ID for each pairing.
-Choose **Save and sync** to apply the configuration or **Sync now** to refresh saved peers.
+Choose **Save and sync** to apply the connection settings and refresh saved peers.
 Scheduled Tasks and `POST /P2PShare/Sync` also work. In `GET /P2PShare/Peers/Status`,
 `LastSyncUtc` advances on each successful sync. `ItemCount` counts the latest accepted snapshot.
 
 ### 6. Choose the receiving view
 
-For standard Jellyfin clients, enable **Show shared movies and shows in standard Jellyfin libraries**.
+For standard Jellyfin clients, enable **Show Shared Movies and Shared Shows in Jellyfin**.
 The setting is `EnableNativeLibraries` in the plugin configuration. The peer can stay on 0.2.
 Upgrading both ends adds parent metadata, HDR color information and subtitle flags.
 
@@ -156,21 +156,35 @@ are applied to outgoing responses so older items keep their IDs and watch state.
 - **Import** happens on watch-stop (after a short grace period) and in a nightly sweep (03:00).
   The sweep alone is sufficient; the stop event just makes it feel immediate.
 
+## Upload policy
+
+In **Sharing**, select the owner’s libraries and inspect the grants for each dedicated
+peer account. Set decimal Mbps for combined traffic, server saves, and catalog and artwork,
+both globally and per peer. Zero leaves that rate unrestricted. The total includes traffic
+from older peers, which identify all video requests as playback. Concurrent upload slots
+apply to media responses. A background save releases its slot between ranges.
+
+Use **Apply sharing settings** to change limits without syncing. Changes to save permission
+reach the receiver on the next sync, including HTTP 304. New marked requests are checked at
+the owner. Keep grants narrow because playback always exposes the video bytes.
+
 ## Import
 
 Import keeps completed files permanently in local libraries. It is independent of the
 metadata-only standard libraries. Leave import paths empty for cache-only use.
 
-- Completed files can be published directly to the destination. For a file already in
-  the cache, import tries a hardlink, then a move, then a copy. A copy needs extra space.
+- Verification always finishes in the cache. Automatic imports try a hardlink and fall back
+  to a staged copy on another volume. A copy needs extra space.
+- Administrator saves from a title, Transfers or the private playlist are explicit and
+  independent of automatic import settings. A waiting job survives restart. Retry an interrupted
+  transfer in Transfers. Dismiss only clears its history.
 - **Naming** follows Jellyfin's conventions:
   - Movies → `ImportFolder/Some Film (1999)/Some Film (1999).mkv`
   - Episodes → `ImportFolder/A Show/Season 01/A Show S01E02.mkv`
 - **Dry run first.** Turn on *Dry run* and use **GET `/P2PShare/Import/Plan`** to see the exact
   generated path for every item before anything is written.
-- **Auto-import consumes permanent storage.** It is on by default per peer, with a per-peer size
-  cap, and imported items are permanently exempt from eviction. Otherwise a cache ceiling silently
-  becomes a full disk.
+- **Auto-import consumes permanent storage.** New peers default to off. Each peer has a size
+  cap. Imported items are exempt from eviction.
 
 ## Security notes
 

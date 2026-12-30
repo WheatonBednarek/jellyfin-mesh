@@ -64,7 +64,8 @@ existing install.
 
 ## Pairing
 
-Peers are paired with a dedicated Jellyfin account. Set this up once on each side, for the other.
+Each owner grants access with a dedicated Jellyfin account. Sharing can be one-way.
+Repeat the setup in the opposite direction only when both servers offer libraries.
 
 1. Decide what to share. You can only grant **whole libraries** — share a library, or make a
    dedicated one for the subset you want to expose.
@@ -72,10 +73,12 @@ Peers are paired with a dedicated Jellyfin account. Set this up once on each sid
    the plugin rejects any other account name.
 3. Restrict the account to the libraries you are sharing. If you leave Jellyfin's default library
    access in place, the peer account can reach your entire server.
-4. Exchange the server URL and dedicated credentials privately. Include any base path,
+4. Open **Dashboard → P2P Share → Sharing**, enable sharing and select those libraries.
+   Set upload limits and save permission for this account, then **Apply sharing settings**.
+5. Exchange the server URL and dedicated credentials privately. Include any base path,
    such as `https://alice.example/jellyfin`. The plugin detects the server ID on sign-in.
-5. On the receiving server, open **Dashboard → P2P Share** and add the peer.
-   Select **Show shared movies and shows in standard Jellyfin libraries** and **Save and sync**.
+6. On the receiving server, open **Dashboard → P2P Share → Connections** and add the server.
+   Select **Show Shared Movies and Shared Shows in Jellyfin** and **Save and sync**.
    Check the sync result, then allow the Jellyfin library scan to finish.
 
 The full runbook, including the rest of the `UserPolicy` to apply, is in
@@ -85,6 +88,9 @@ The full runbook, including the rest of the `UserPolicy` to apply, is in
 
 - **Standard libraries** are opt-in. The plugin creates each library when it first has content.
   Accounts with all-library access can see both. Grant restricted users access through Jellyfin.
+  Jellyfin indexes metadata before fetching posters and then secondary artwork. Images stay
+  in Jellyfin's local metadata storage. Check indexed titles and cached primary images in
+  **Connections**. An unchanged catalog can still retry missing posters.
   Source quality appears in the overview and media details, leaving the title available for search.
   Audio and episodes missing their show or numbering stay under **Shared**.
 - **Shared** remains the default on upgrade. Leave the checkbox off for the original browsing
@@ -93,6 +99,29 @@ The full runbook, including the rest of the `UserPolicy` to apply, is in
 - **[Seerr](https://docs.seerr.dev/)** is optional for discovery and requests. Include the two
   libraries in its scan if shared titles should count as available. Exclude them if requests
   should still be possible for a permanent local copy. Playback always goes through Jellyfin.
+
+## Owner controls
+
+**Sharing** shows upload slots in use and bytes sent since startup. Give each peer its own
+account. A limit applies to the account across all simultaneous connections and range requests.
+Limits can change while Jellyfin runs.
+
+| Setting | Scope |
+|---|---|
+| Total Mbps | Playback, marked saves and authenticated catalog and artwork requests combined |
+| Server saves Mbps | Additional ceiling for background transfers that identify themselves as saves |
+| Catalog and art Mbps | Additional ceiling for authenticated manifest and item image requests |
+| Simultaneous uploads | Original-file responses, including byte ranges |
+| Allow saves | Explicit Mesh saves and cooperating receivers' automatic imports |
+
+Set each rate on the whole server or on a specific peer. The lowest applicable positive limit
+wins. Zero adds no restriction. For example, on a 40 Mbps uplink, setting a total of 30, saves
+to 8 and artwork to 2 leaves headroom for playback and other traffic. These are ceilings,
+not reserved rates. The sender must run this version for the limits to work.
+
+A receiver may retain any video it can play. Older versions do not mark saves. Owner controls
+apply to Mesh traffic, leaving ordinary Jellyfin clients and anonymous image requests outside
+the budget. Keep dedicated peer accounts restricted as described in the deployment guide.
 
 ## Using it
 
@@ -109,18 +138,23 @@ The full runbook, including the rest of the `UserPolicy` to apply, is in
   Seeking past the downloaded portion fetches the requested interval directly.
 - **Later plays** work offline once the entire file has been cached and verified.
   Seeking straight to the end does not fill the skipped portion.
-- **Save to library** in **Dashboard → P2P Share** lets an administrator keep one movie
-  or episode without playing it. Search by title or episode number such as `S01E02`.
-  Check the source, size and destination, then select **Save to Movies** or **Save to Shows**.
-  Each local movie or TV library folder gets its own choice. The transfer continues after
-  you close the page. Return to see progress or cancel. Only one save runs at a time.
-  The server uses a completed cache copy when available, checks the length and any supplied
-  checksum, refuses to overwrite an existing file and queues a library scan. Hidden local
-  matches disappear from the shared libraries on the next sync. Manual saves write real
-  files even with automatic imports disabled or in dry run.
+- **Save to my server** appears in a shared movie or episode's links for admins in
+  Jellyfin Web. Choose the destination to start a permanent save. **Dashboard → P2P Share
+  → Transfers** also lets you search by title or episode number such as `S01E02`.
+- **TV and phone shortcut.** Enable a private playlist in **Transfers**. As that administrator,
+  add one shared movie or episode to **Save to my server** using the app's playlist menu.
+  If multiple folders fit, open Transfers to choose one. Sharing the playlist disables the
+  shortcut. Removing playlist entries leaves downloads and files alone.
+- **Downloads** run one at a time and continue after closing the page. A restart restores
+  waiting jobs and marks an interrupted download for retry from the beginning. Cancel removes
+  partial data. Dismiss removes only the history entry. Mesh checks the advertised length
+  and checksum when available, uses verified cached originals when possible, and refuses to
+  replace an existing file. Jellyfin indexes the finished file. A local match disappears from
+  shared libraries on the next sync when hiding is enabled. Explicit saves write permanent
+  files even when automatic import is off or in dry run.
 - **Import** turns a finished download into a library item. Turn on dry run and check
   `/P2PShare/Import/Plan` to see the paths before anything is written.
-- **Auto-import uses permanent storage.** It is on by default per peer, with a size cap, and
+- **Auto-import uses permanent storage.** New connections default to off. Existing settings are preserved. Set a size cap per peer. Automatically
   imported items are exempt from cache eviction.
 
 Movies import as `Some Film (1999)/Some Film (1999).mkv`; episodes as
@@ -130,12 +164,12 @@ TV naming is skipped rather than guessed.
 ## How it works
 
 1. **Share** — grant whole libraries to a dedicated non-admin account, one per peer.
-2. **Sync** — each side pulls the other's catalogue daily and at startup.
+2. **Sync** — the receiver pulls each enabled catalog daily and at startup.
 3. **Browse** — Jellyfin indexes managed entries or displays the original Shared view.
 4. **Play** — the client requests a locally-served URL; the plugin fetches missing byte ranges from
    the peer while relaying them to the client.
 5. **Cache** — the file is written to a `.part` file, hash-verified on completion, then renamed.
-6. **Import** — on playback stop or a nightly sweep, the finished file is published into a library.
+6. **Import** — when enabled, a playback stop or nightly sweep can publish the finished file.
 
 Auth uses dedicated non-admin accounts, one per peer, named `peer-*`. API keys cannot be used:
 Jellyfin makes every API key an unconditional administrator, so it cannot be scoped to one library.

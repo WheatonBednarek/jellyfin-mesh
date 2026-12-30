@@ -234,6 +234,9 @@ def exercise(state, video):
     status, _, backdrop = wait_for('secondary artwork after posters', lambda:
         req(receiver, f'/Items/{movie["Id"]}/Images/Backdrop/0', token=bt, raw=True))
     assert status == 200 and len(backdrop) > 100
+    assert req(owner, '/P2PShare/Activity', token=at)['TotalBytes'] > 0
+    coverage = req(receiver, '/P2PShare/Coverage', token=bt)
+    assert coverage['Movies'] == 1 and coverage['Episodes'] == 2 and coverage['Images'] > 0, coverage
     before = {x['Name']: x['Id'] for x in found}
     sync2 = req(receiver, '/P2PShare/Sync', 'POST', token=bt)
     assert sync2['Peers'][0]['Success'], sync2
@@ -299,6 +302,40 @@ def exercise(state, video):
     resumed = req(receiver, f'/Users/{bu}/Items/{movie["Id"]}', token=bt)['UserData']
     assert resumed['PlaybackPositionTicks'] == progress['PositionTicks'], resumed
     owner_movie = next(x for x in items(owner, at, au, IncludeItemTypes='Movie') if x['Name'] == 'Smoke Movie')
+    # Exercise sender-side policy with the actual paired user, including conditional sync.
+    owner_cfg = req(owner, f'/Plugins/{PLUGIN}/Configuration', token=at)
+    activity = req(owner, '/P2PShare/Activity', token=at)
+    assert len(activity['Peers']) == 1 and activity['TotalBytes'] > 0, activity
+    user = activity['Peers'][0]['UserId']
+    paired = req(receiver, f'/Plugins/{PLUGIN}/Configuration', token=bt)['Peers'][0]['AccessToken']
+    blob = '/P2PShare/Blob/' + owner_movie['Id']
+    # A native peer artwork request consumes the same account's budget.
+    before_image = req(owner, '/P2PShare/Activity', token=at)['TotalBytes']
+    _, _, image = req(owner, f'/Items/{owner_movie["Id"]}/Images/Primary?maxWidth=300', token=paired, raw=True)
+    assert req(owner, '/P2PShare/Activity', token=at)['TotalBytes'] >= before_image + len(image)
+    owner_cfg['Share'].update(MaxSaveMbps=1, PeerLimits=[dict(UserId=user, MaxMbps=4, AllowSaves=False)])
+    req(owner, f'/Plugins/{PLUGIN}/Configuration', 'POST', owner_cfg, at)
+    info = req(owner, '/P2PShare/Info', token=paired)
+    assert not info['AllowSaves'] and info['MaxUploadMbps'] == 4 and info['MaxSaveMbps'] == 1, info
+    req(receiver, '/P2PShare/Sync', 'POST', token=bt)
+    assert not req(receiver, f'/Plugins/{PLUGIN}/Configuration', token=bt)['Peers'][0]['OwnerAllowsSaves']
+    try:
+        req(owner, blob, token=paired, headers={'X-Mesh-Action': 'save', 'Range': 'bytes=0-31'}, raw=True)
+        raise AssertionError('Denied save succeeded')
+    except RuntimeError as err:
+        assert 'HTTP 403' in str(err), err
+    start = time.monotonic()
+    code, h, body = req(owner, blob, token=paired, headers={'Range': 'bytes=0-499999'}, raw=True)
+    elapsed = time.monotonic() - start
+    assert code == 206 and body == reference[:500000] and 0.85 <= elapsed <= 4, (elapsed, len(body))
+    print('500 kB at 4 Mbps took %.2f seconds.' % elapsed, flush=True)
+    owner_cfg['Share'].update(MaxSaveMbps=0, PeerLimits=[])
+    req(owner, f'/Plugins/{PLUGIN}/Configuration', 'POST', owner_cfg, at)
+    req(receiver, '/P2PShare/Sync', 'POST', token=bt)
+    assert req(receiver, f'/Plugins/{PLUGIN}/Configuration', token=bt)['Peers'][0]['OwnerAllowsSaves']
+    detail = req(receiver, f'/Users/{bu}/Items/{movie["Id"]}', token=bt)
+    assert detail['ExternalUrls'][0]['Url'].endswith('&itemId=' + movie['Id'].replace('-', '')), detail['ExternalUrls']
+    assert not detail['CanDownload'] and not detail['CanDelete']
     owner_data = req(owner, f'/Users/{au}/Items/{owner_movie["Id"]}', token=at)['UserData']
     assert owner_data['PlaybackPositionTicks'] == 0, owner_data
     # Jellyfin skips an entirely empty library root. Check that removing the last
@@ -317,13 +354,41 @@ def exercise(state, video):
     local.mkdir(exist_ok=True)
     if not any(f['Name'] == 'Local Shows' for f in folders):
         library(receiver, bt, 'Local Shows', 'tvshows', '/config/local-shows')
+    movies = RIG / 'receiver/config/local-movies'
+    movies.mkdir(exist_ok=True)
+    if not any(f['Name'] == 'Local Movies' for f in folders):
+        library(receiver, bt, 'Local Movies', 'movies', '/config/local-movies')
     choices = req(receiver, '/P2PShare/Save/Search?query=smoke%20s01e02', token=bt)
     assert len(choices) == 1 and choices[0]['Library'] == 'Local Shows', choices
     save = '/P2PShare/Save/' + choices[0]['Id']
-    req(receiver, save, 'POST', token=bt)
+    ep_id = by_name['Smoke Episode 2']['Id']
+    assert req(receiver, '/P2PShare/Save/Item/' + ep_id, token=bt) == choices
+    owner_cfg['Share'].update(PeerLimits=[dict(UserId=user, MaxSaveMbps=1, MaxConcurrentUploads=1, AllowSaves=True)])
+    req(owner, f'/Plugins/{PLUGIN}/Configuration', 'POST', owner_cfg, at)
+    playlist = req(receiver, '/P2PShare/Save/Playlist', 'POST', token=bt)
+    assert playlist['Enabled']
+    req(receiver, f'/Playlists/{playlist["Id"]}/Items?ids={ep_id}&userId={bu}', 'POST', token=bt)
+    queue = req(receiver, '/P2PShare/Save/Queue', token=bt)
+    assert len(queue) == 1 and queue[0]['Id'] == choices[0]['Id'], queue
+    req(receiver, '/P2PShare/Save/Playlist', 'DELETE', token=bt)
+    def jobs():
+        return req(receiver, '/P2PShare/Save/Queue', token=bt)
+    wait_for('active save with progress', lambda: jobs()[0]['State'] == 'Saving' and jobs()[0]['Bytes'] > 0, 15)
+    first_id = by_name['Smoke Episode 1']['Id']
+    another = req(receiver, '/P2PShare/Save/Item/' + first_id, token=bt)[0]['Id']
+    other = '/P2PShare/Save/' + another
+    assert req(receiver, other, 'POST', token=bt)['State'] == 'Queued'
+    assert req(receiver, other + '/Cancel', 'POST', token=bt)['State'] == 'Cancelled'
+    assert req(receiver, other + '/Dismiss', 'POST', token=bt)['Removed']
+    req(receiver, save + '/Cancel', 'POST', token=bt)
+    wait_for('cancel active save', lambda: jobs()[0]['State'] == 'Cancelled', 20)
+    assert not list(local.rglob('*.part')) and not list(local.rglob('*.mp4'))
+    owner_cfg['Share'].update(PeerLimits=[])
+    req(owner, f'/Plugins/{PLUGIN}/Configuration', 'POST', owner_cfg, at)
+    req(receiver, save + '/Retry', 'POST', token=bt)
     def finished():
         job = req(receiver, '/P2PShare/Save/Status', token=bt)
-        return job if not job['Running'] else None
+        return job if job['State'] not in ('Saving', 'Queued') else None
     status = wait_for('permanent save', finished)
     assert status['Message'].startswith('Saved to Local Shows'), status
     saved = local / 'Smoke Show/Season 01/Smoke Show S01E02.mp4'
@@ -332,9 +397,11 @@ def exercise(state, video):
     assert 'Already' in req(receiver, save, 'POST', token=bt)['Message']
     wait_for('local episode indexing', lambda: any(x.get('Path', '').startswith('/config/local-shows/')
              for x in items(receiver, bt, bu, IncludeItemTypes='Episode')))
+    assert req(receiver, save + '/Dismiss', 'POST', token=bt)['Removed']
+    assert saved.exists() and not jobs()
     saved.unlink()
     req(receiver, '/Library/Refresh', 'POST', token=bt)
-    print('PASS: single episode save, duplicate prevention, local indexing, pairing, sync, native libraries, hierarchy, metadata, search, artwork, stable IDs, direct ranges, HLS transcode, local resume, removal and re-enable', flush=True)
+    print('PASS: owner rate and permission, image metering, title link, playlist save, queued and active cancellation, retry, duplicate prevention, local indexing, pairing, sync, native libraries, hierarchy, metadata, search, artwork, stable IDs, direct ranges, HLS transcode, local resume, removal and re-enable', flush=True)
 
 
 def main():

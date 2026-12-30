@@ -1,3 +1,7 @@
+using Jellyfin.Plugin.P2PShare.Native;
+using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Providers;
+using Jellyfin.Data.Enums;
 using Jellyfin.Plugin.P2PShare.Cache;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.MediaInfo;
@@ -12,7 +16,7 @@ namespace Jellyfin.Plugin.P2PShare.Channel;
 // Web and some TV apps follow MediaSourceInfo.Path directly. The address Jellyfin
 // chose for ffmpeg may be a container IP. Only rewrite outgoing signed sources,
 // keeping internal media resolution independent of request headers.
-internal sealed class ClientStreamFilter(StreamTokenService tokens) : IResultFilter
+internal sealed class ClientStreamFilter(StreamTokenService tokens, ILibraryManager? library = null, NativeCatalog? catalog = null) : IResultFilter
 {
     private const string Route = "/P2PShare/Stream/";
 
@@ -35,6 +39,23 @@ internal sealed class ClientStreamFilter(StreamTokenService tokens) : IResultFil
                 break;
             case BaseItemDto item:
                 Publish(request, item.MediaSources);
+                if (item.Type is BaseItemKind.Movie or BaseItemKind.Episode && request.Host.HasValue
+                    && catalog?.Owns(library?.GetItemById(item.Id)?.Path) == true)
+                {
+                    // A client download of the .strm would only contain an opaque marker.
+                    item.CanDownload = false;
+                    item.CanDelete = false;
+                    if (context.HttpContext.User.IsInRole("Administrator"))
+                    {
+                        var web = UriHelper.BuildAbsolute(ClientScheme(request), request.Host, request.PathBase, new PathString("/web/"));
+                        var link = new ExternalUrl
+                        {
+                            Name = "Save to my server",
+                            Url = web + "#/configurationpage?name=P2PShare&itemId=" + item.Id.ToString("N")
+                        };
+                        item.ExternalUrls = [link, .. item.ExternalUrls ?? []];
+                    }
+                }
                 break;
             case QueryResult<BaseItemDto> page:
                 foreach (var dto in page.Items) Publish(request, dto.MediaSources);
