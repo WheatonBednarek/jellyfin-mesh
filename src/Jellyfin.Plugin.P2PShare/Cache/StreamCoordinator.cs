@@ -496,7 +496,7 @@ public sealed class StreamCoordinator
 
     internal static void RecordRelayBytes(long count) => Interlocked.Add(ref _fetchBytes, count);
 
-    private async Task<HttpResponseMessage> OpenPeerRangeAsync(
+    internal async Task<HttpResponseMessage> OpenPeerRangeAsync(
         PeerConfig peer,
         ManifestItem item,
         long from,

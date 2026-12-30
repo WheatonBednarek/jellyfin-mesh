@@ -84,6 +84,7 @@ public class ServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<CacheEvictor>();
 
         // Import layer.
+        serviceCollection.AddSingleton<ManualSave>();
         serviceCollection.AddSingleton<ImportPlanner>();
         serviceCollection.AddSingleton<ImportService>();
 

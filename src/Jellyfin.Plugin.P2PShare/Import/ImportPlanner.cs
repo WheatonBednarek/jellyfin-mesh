@@ -72,6 +72,18 @@ public sealed class ImportPlanner
         ArgumentException.ThrowIfNullOrEmpty(sourcePath);
         ArgumentNullException.ThrowIfNull(configuration);
 
+        return Build(item, cacheKey, sourcePath, configuration);
+    }
+
+    // Manual saves need to show the final name before downloading anything.
+    internal static ImportPlan Preview(StoredManifestItem row, string root)
+        => Build(row.Item, row.CacheKey, string.Empty, new PluginConfiguration
+        {
+            ImportPaths = [new ImportPathEntry { Kind = row.Kind, Path = root }]
+        });
+
+    private static ImportPlan Build(ManifestItem item, string cacheKey, string sourcePath, PluginConfiguration configuration)
+    {
         var plan = new ImportPlan
         {
             CacheKey = cacheKey,
@@ -97,7 +109,7 @@ public sealed class ImportPlanner
             SourcePath = sourcePath
         };
 
-        if (!File.Exists(sourcePath))
+        if (sourcePath.Length > 0 && !File.Exists(sourcePath))
         {
             plan.BlockingReason = "The cached file is not present.";
             return plan;

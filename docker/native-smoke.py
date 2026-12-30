@@ -307,7 +307,29 @@ def exercise(state, video):
             wait_for('native items after re-enable', native)
         else:
             wait_for('removal of indexed entries', lambda: not items(receiver, bt, bu, IncludeItemTypes='Movie,Episode'))
-    print('PASS: pairing, sync, native libraries, hierarchy, metadata, search, artwork, stable IDs, direct ranges, HLS transcode, local resume, removal and re-enable', flush=True)
+    # Save one unwatched episode into a real TV library with automatic imports disabled.
+    local = RIG / 'receiver/config/local-shows'
+    local.mkdir(exist_ok=True)
+    if not any(f['Name'] == 'Local Shows' for f in folders):
+        library(receiver, bt, 'Local Shows', 'tvshows', '/config/local-shows')
+    choices = req(receiver, '/P2PShare/Save/Search?query=smoke%20s01e02', token=bt)
+    assert len(choices) == 1 and choices[0]['Library'] == 'Local Shows', choices
+    save = '/P2PShare/Save/' + choices[0]['Id']
+    req(receiver, save, 'POST', token=bt)
+    def finished():
+        job = req(receiver, '/P2PShare/Save/Status', token=bt)
+        return job if not job['Running'] else None
+    status = wait_for('permanent save', finished)
+    assert status['Message'].startswith('Saved to Local Shows'), status
+    saved = local / 'Smoke Show/Season 01/Smoke Show S01E02.mp4'
+    assert saved.read_bytes() == video.read_bytes()
+    assert [saved] == list(local.rglob('*.mp4'))
+    assert 'Already' in req(receiver, save, 'POST', token=bt)['Message']
+    wait_for('local episode indexing', lambda: any(x.get('Path', '').startswith('/config/local-shows/')
+             for x in items(receiver, bt, bu, IncludeItemTypes='Episode')))
+    saved.unlink()
+    req(receiver, '/Library/Refresh', 'POST', token=bt)
+    print('PASS: single episode save, duplicate prevention, local indexing, pairing, sync, native libraries, hierarchy, metadata, search, artwork, stable IDs, direct ranges, HLS transcode, local resume, removal and re-enable', flush=True)
 
 
 def main():

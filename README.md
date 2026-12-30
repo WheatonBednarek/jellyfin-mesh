@@ -4,7 +4,7 @@ Watch a peer’s movies and shows using your existing Jellyfin account. With sta
 enabled, they appear in **Shared Movies** and **Shared Shows**, with Jellyfin search, season
 navigation and local watch progress. Your apps only need access to your own Jellyfin server.
 
-Sync transfers catalogue details and artwork. Video starts downloading when you press play.
+Sync transfers catalogue details and artwork. Video downloads start when you play or save a title.
 Completed files can play from the verified cache while the peer is offline. Permanent import
 is optional. No extra service or client extension is required.
 
@@ -109,6 +109,15 @@ The full runbook, including the rest of the `UserPolicy` to apply, is in
   Seeking past the downloaded portion fetches the requested interval directly.
 - **Later plays** work offline once the entire file has been cached and verified.
   Seeking straight to the end does not fill the skipped portion.
+- **Save to library** in **Dashboard → P2P Share** lets an administrator keep one movie
+  or episode without playing it. Search by title or episode number such as `S01E02`.
+  Check the source, size and destination, then select **Save to Movies** or **Save to Shows**.
+  Each local movie or TV library folder gets its own choice. The transfer continues after
+  you close the page. Return to see progress or cancel. Only one save runs at a time.
+  The server uses a completed cache copy when available, checks the length and any supplied
+  checksum, refuses to overwrite an existing file and queues a library scan. Hidden local
+  matches disappear from the shared libraries on the next sync. Manual saves write real
+  files even with automatic imports disabled or in dry run.
 - **Import** turns a finished download into a library item. Turn on dry run and check
   `/P2PShare/Import/Plan` to see the paths before anything is written.
 - **Auto-import uses permanent storage.** It is on by default per peer, with a size cap, and
@@ -146,6 +155,10 @@ Admin endpoints, all requiring elevation:
 | `GET /P2PShare/Status` | Plugin and cache status |
 | `POST /P2PShare/Sync` | Force a manifest sync |
 | `GET /P2PShare/Peers/Status` | Saved peer status, item count and last successful sync |
+| `GET /P2PShare/Save/Search?query=...` | Preview up to 50 matching files and library destinations |
+| `POST /P2PShare/Save/{id}` | Save the selected original to the previewed destination |
+| `GET /P2PShare/Save/Status` | Read progress and the latest result |
+| `POST /P2PShare/Save/{id}/Cancel` | Cancel an active save |
 | `GET /P2PShare/Import/Plan` | Dry run — the path each item would be written to |
 | `POST /P2PShare/Import/Run` | Run the import now |
 | `GET /P2PShare/Diagnostics/Fetches` | Peer fetch and read-ahead counters |

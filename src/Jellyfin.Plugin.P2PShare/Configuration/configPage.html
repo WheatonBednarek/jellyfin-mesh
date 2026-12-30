@@ -29,6 +29,20 @@
                 press play. Completed files stay in the local cache.
             </p>
 
+            <form id="saveTitleForm" class="verticalSection">
+                <h3 class="sectionTitle">Save to library</h3>
+                <p class="fieldDescription">Keep one original file permanently, even if the peer goes offline.
+                    This works independently of automatic imports and their dry run. You can leave this page while it saves.</p>
+                <div class="flex align-items-center" style="gap:1em">
+                    <input type="search" is="emby-input" id="saveTitleQuery" required maxlength="160"
+                           placeholder="Movie, show or episode (S01E02)" aria-label="Search shared titles" />
+                    <button is="emby-button" type="submit" class="raised"><span>Search</span></button>
+                </div>
+                <div role="status" aria-live="polite" id="saveTitleStatus"></div>
+                <button is="emby-button" type="button" class="raised hide" id="cancelSave">Cancel download</button>
+                <div id="saveTitleResults"></div>
+            </form>
+
             <form id="p2pShareForm">
 
                 <!-- ============================ Peers ============================ -->
@@ -115,7 +129,7 @@
 
                 <!-- ============================ Import ============================ -->
                 <div class="verticalSection">
-                    <h3 class="sectionTitle">Import into a library</h3>
+                    <h3 class="sectionTitle">Automatic imports</h3>
                     <p class="fieldDescription">
                         To keep completed files permanently, choose local library folders below.
                         Leave both paths blank to use only the cache.
@@ -128,7 +142,7 @@
 
                     <label class="checkboxContainer">
                         <input type="checkbox" id="importDryRun" is="emby-checkbox" />
-                        <span>Dry run (show planned paths without writing anything)</span>
+                        <span>Dry run for automatic imports</span>
                     </label>
 
                     <!--
@@ -173,6 +187,77 @@
                 el.style.display = 'block';
                 el.style.color = isError ? '#c33' : '';
             }
+
+            var saveForm = document.querySelector('#saveTitleForm');
+            var saveResults = document.querySelector('#saveTitleResults');
+            var saveStatus = document.querySelector('#saveTitleStatus');
+            var cancelSave = document.querySelector('#cancelSave');
+            var timer;
+            function saveRequest(path, method) {
+                return apiClient().ajax({
+                    type: method || 'GET',
+                    url: apiClient().getUrl('P2PShare/Save/' + path),
+                    dataType: 'json'
+                });
+            }
+
+            function saveError() {
+                saveStatus.textContent = 'Could not check the save. Reopen this page to see its status.';
+            }
+
+            function showSave(job) {
+                clearTimeout(timer);
+                saveStatus.textContent = (job.Title ? job.Title + ' · ' : '') + job.Message +
+                    (job.Running ? ' ' + Math.floor(100 * job.Bytes / job.Total) + '%' : '');
+                cancelSave.classList.toggle('hide', !job.Running);
+                cancelSave.onclick = function () {
+                    saveRequest(job.Id + '/Cancel', 'POST').then(showSave, saveError);
+                };
+                saveResults.querySelectorAll('button').forEach(function (b) { b.disabled = job.Running; });
+                if (job.Running && saveForm.isConnected) {
+                    timer = setTimeout(loadSaveStatus, 2000);
+                }
+            }
+
+            function loadSaveStatus() {
+                saveRequest('Status').then(showSave, saveError);
+            }
+
+            saveForm.addEventListener('submit', function (event) {
+                event.preventDefault();
+                var query = document.querySelector('#saveTitleQuery').value.trim();
+                if (!query) return;
+                saveResults.textContent = 'Searching…';
+                saveRequest('Search?query=' + encodeURIComponent(query)).then(function (rows) {
+                    saveResults.textContent = rows.length ? '' :
+                        'No matches. Check the title, sync the peer and make sure you have a local Movies or Shows library.';
+                    rows.forEach(function (row) {
+                        var result = document.createElement('div');
+                        result.style.cssText = 'padding:1em 0;border-bottom:1px solid #8885;overflow-wrap:anywhere';
+                        var label = document.createElement('strong');
+                        label.textContent = row.Title;
+                        var detail = document.createElement('div');
+                        detail.className = 'fieldDescription';
+                        detail.textContent = row.Source + ' · ' + (row.Bytes / 1073741824).toFixed(2) + ' GiB · ' + row.Destination;
+                        var button = document.createElement('button');
+                        button.type = 'button';
+                        button.className = 'raised button-submit emby-button';
+                        button.textContent = 'Save to ' + row.Library;
+                        button.disabled = !cancelSave.classList.contains('hide');
+                        button.onclick = function () {
+                            button.disabled = true;
+                            saveRequest(row.Id, 'POST').then(showSave, function () {
+                                button.disabled = false;
+                                saveError();
+                            });
+                        };
+                        result.append(label, detail, button);
+                        saveResults.appendChild(result);
+                    });
+                    if (rows.length === 50) saveResults.append('Showing the first 50 results. Refine your search to see more.');
+                }, function () { saveResults.textContent = 'Search failed. Try again.'; });
+            });
+            loadSaveStatus();
 
             // ---- peers -------------------------------------------------------
 
